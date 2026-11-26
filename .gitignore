@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.staging/
+*.tmp
+*.safetensors
+*.report.json
+.pytest_cache/
+.venv/
+dist/
+build/
+*.egg-info/

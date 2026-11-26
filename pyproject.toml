@@ -1,0 +1,15 @@
+[project]
+name = "comfyui-kandinsky-imagesr2"
+description = "Hyper-optimized native ComfyUI custom nodes for Kandinsky-ImageSR-2.0 with comfy-kitchen kernels and INT8 ConvRot / W4A8 quantization support"
+version = "0.1.0"
+license = { file = "LICENSE" }
+requires-python = ">=3.12"
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/NidAll/ComfyUI-Kandinsky-ImageSR2"
+
+[tool.comfy]
+PublisherId = "nidall"
+DisplayName = "Kandinsky ImageSR 2.0 Native"
+Icon = ""

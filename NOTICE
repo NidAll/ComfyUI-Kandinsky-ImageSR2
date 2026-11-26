@@ -1,0 +1,16 @@
+Native ComfyUI Kandinsky ImageSR 2.0 integration. Package code is GPL-3.0.
+
+Model architecture, pre-baked zero-text conditioning, single-step flow equation,
+and boundary-aware Hanning tiling are adapted from Kandinsky Lab's
+kandinsky-image-sr (MIT License) and Kandinsky-ImageSR-2.0
+(kandinskylab/Kandinsky-ImageSR-2.0@7d5b5ed7def0b45b98f398c0b295a6b1658863db).
+
+Kandinsky 5 transformer submodule references adapted from Hugging Face Diffusers
+(Apache-2.0; see licenses/Apache-2.0.txt).
+
+Kandinsky-ImageSR-2.0 transformer weights are licensed MIT by Kandinsky Lab.
+The compatible FLUX.1 AutoencoderKL VAE (black-forest-labs/FLUX.1-schnell) is
+separately licensed Apache-2.0 by Black Forest Labs.
+
+No endorsement by Kandinsky Lab, Hugging Face, Black Forest Labs, or Comfy-Org
+is implied.
