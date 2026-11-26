@@ -1,8 +1,8 @@
 """Resumable, dual-GPU Kandinsky-ImageSR-2.0 converter & quantizer for ComfyUI.
 
 Produces ComfyUI-ready single-file safetensors checkpoints:
-  1. BF16 (modulation-folded, optionally QKV-fused) -- ~7.93 GB (2.31 GB smaller than HF)
-  2. INT8 ConvRot-256 (per-row FP32 scales + optional weight-MSE scale search) -- ~4.00 GB
+  1. BF16 (FP32 modulation-folded, optionally QKV-fused) -- ~7.93 GB (2.31 GB smaller than official FP32 HF release)
+  2. INT8 ConvRot-256 (per-row FP32 scales + weight-MSE scale search by default) -- ~4.00 GB
   3. W4A8 (asym_w4a8_int8, G=16, ConvRot-256, adaptive Lloyd-Max codebook) -- ~2.28 GB
 
 Designed for both Kaggle 2x T4 (sm_75, 2x16 GB VRAM) parallel conversion and local hosts.
@@ -13,13 +13,15 @@ during conversion). The ComfyUI inference pack never imports this script.
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 import gc
 import hashlib
 import json
 import os
 from pathlib import Path
+import queue
 import re
+import threading
 import time
 from typing import Any
 
@@ -116,11 +118,6 @@ def _build_tensor_index(shards: list[Path]) -> dict[str, Path]:
     return index
 
 
-def _load_key(index: dict[str, Path], key: str) -> torch.Tensor:
-    with safe_open(str(index[key]), framework="pt", device="cpu") as f:
-        return f.get_tensor(key)
-
-
 def _count_blocks(keys: set[str]) -> int:
     block_ids = set()
     for k in keys:
@@ -131,6 +128,31 @@ def _count_blocks(keys: set[str]) -> int:
     return (max(block_ids) + 1) if block_ids else 0
 
 
+class _ShardReader:
+    """Lazy safetensors shard cache so conversion reads tensors on demand without preloading all shards."""
+
+    def __init__(self, shards: list[Path]) -> None:
+        self.index = _build_tensor_index(shards)
+        self._handles: dict[Path, Any] = {}
+
+    def __enter__(self) -> _ShardReader:
+        return self
+
+    def __exit__(self, *args) -> None:
+        for handle in self._handles.values():
+            handle.__exit__(None, None, None)
+        self._handles.clear()
+
+    def get(self, key: str) -> torch.Tensor:
+        shard = self.index[key]
+        handle = self._handles.get(shard)
+        if handle is None:
+            handle = safe_open(str(shard), framework="pt", device="cpu")
+            handle.__enter__()
+            self._handles[shard] = handle
+        return handle.get_tensor(key)
+
+
 def build_folded_bf16_state_dict(
     shards: list[Path],
     source_cfg: dict[str, Any],
@@ -138,89 +160,94 @@ def build_folded_bf16_state_dict(
     fuse_qkv: bool = True,
     source_ref: str = SOURCE_REPO_DEFAULT,
 ) -> tuple[dict[str, torch.Tensor], dict[str, str], dict[str, Any]]:
-    """Merge shards, fold visual_modulation -> exact FP32 modulation_table, optionally fuse QKV."""
-    index = _build_tensor_index(shards)
-    all_keys = set(index.keys())
-    num_blocks = _count_blocks(all_keys)
-    if num_blocks == 0:
-        raise ValueError("Source checkpoint contains no visual_transformer_blocks.* keys")
+    """Stream shards lazily, fold visual_modulation -> FP32 modulation_table, optionally fuse QKV."""
+    with _ShardReader(shards) as reader:
+        all_keys = set(reader.index.keys())
+        num_blocks = _count_blocks(all_keys)
+        if num_blocks == 0:
+            raise ValueError("Source checkpoint contains no visual_transformer_blocks.* keys")
 
-    already_folded = "visual_transformer_blocks.0.modulation_table" in all_keys
-    already_fused_qkv = "visual_transformer_blocks.0.self_attention.to_qkv.weight" in all_keys
+        already_folded = "visual_transformer_blocks.0.modulation_table" in all_keys
+        already_fused_qkv = "visual_transformer_blocks.0.self_attention.to_qkv.weight" in all_keys
 
-    # Keep a single-pass map from shard -> list of keys to minimize file opens.
-    raw: dict[str, torch.Tensor] = {}
-    for shard in shards:
-        with safe_open(str(shard), framework="pt", device="cpu") as f:
-            for k in f.keys():
-                raw[k] = f.get_tensor(k)
+        consumed: set[str] = set()
+        out: dict[str, torch.Tensor] = {}
+        mod_fold_max_diff = 0.0
 
-    out: dict[str, torch.Tensor] = {}
-    mod_fold_max_diff = 0.0
+        # 1. Fold modulation tables on the fly (never holds all 2.36 GB of raw FP32 weights at once).
+        if not already_folded:
+            if "time_embed_table" not in all_keys:
+                raise ValueError("Unfolded checkpoint is missing time_embed_table")
+            time_embed_table = reader.get("time_embed_table").float()
+            consumed.add("time_embed_table")
+            activated = F.silu(time_embed_table)
 
-    # 1. Fold modulation tables (bit-exact FP32)
-    if not already_folded:
-        if "time_embed_table" not in raw:
-            raise ValueError("Unfolded checkpoint is missing time_embed_table")
-        time_embed_table = raw.pop("time_embed_table").float()
-        activated = F.silu(time_embed_table)
-        for i in range(num_blocks):
-            w_key = f"visual_transformer_blocks.{i}.visual_modulation.out_layer.weight"
-            b_key = f"visual_transformer_blocks.{i}.visual_modulation.out_layer.bias"
-            w = raw.pop(w_key).float()
-            b = raw.pop(b_key).float() if b_key in raw else None
-            full = F.linear(activated, w, b)
-            sa_p, _dead_cross, ff_p = torch.chunk(full, 3, dim=-1)
-            model_dim = sa_p.shape[-1] // 3
-            table = torch.cat((sa_p, ff_p), dim=-1).view(-1, 6, model_dim).contiguous()
-            # Self-check row 0 equivalence against eager F.linear(F.silu(...))
-            ref0 = F.linear(F.silu(time_embed_table[:1]), w, b)
-            ref_sa, _, ref_ff = torch.chunk(ref0, 3, dim=-1)
-            diff = (
-                table[:1].reshape(1, -1) - torch.cat((ref_sa, ref_ff), dim=-1)
-            ).abs().max().item()
-            mod_fold_max_diff = max(mod_fold_max_diff, diff)
-            out[f"visual_transformer_blocks.{i}.modulation_table"] = table
-            del w, b, full, sa_p, _dead_cross, ff_p
+            for i in range(num_blocks):
+                w_key = f"visual_transformer_blocks.{i}.visual_modulation.out_layer.weight"
+                b_key = f"visual_transformer_blocks.{i}.visual_modulation.out_layer.bias"
+                w = reader.get(w_key).float()
+                consumed.add(w_key)
+                b = None
+                if b_key in all_keys:
+                    b = reader.get(b_key).float()
+                    consumed.add(b_key)
+                full = F.linear(activated, w, b)
+                sa_p, _dead_cross, ff_p = torch.chunk(full, 3, dim=-1)
+                model_dim = sa_p.shape[-1] // 3
+                table = torch.cat((sa_p, ff_p), dim=-1).view(-1, 6, model_dim).contiguous()
+                ref0 = F.linear(F.silu(time_embed_table[:1]), w, b)
+                ref_sa, _, ref_ff = torch.chunk(ref0, 3, dim=-1)
+                diff = (
+                    table[:1].reshape(1, -1) - torch.cat((ref_sa, ref_ff), dim=-1)
+                ).abs().max().item()
+                mod_fold_max_diff = max(mod_fold_max_diff, diff)
+                out[f"visual_transformer_blocks.{i}.modulation_table"] = table
+                del w, b, full, sa_p, _dead_cross, ff_p
 
-        out_w = raw.pop("out_layer.modulation.out_layer.weight").float()
-        out_b = (
-            raw.pop("out_layer.modulation.out_layer.bias").float()
-            if "out_layer.modulation.out_layer.bias" in raw
-            else None
-        )
-        out_full = F.linear(activated, out_w, out_b)
-        model_dim = out_full.shape[-1] // 2
-        out["out_layer.modulation_table"] = out_full.view(-1, 2, model_dim).contiguous()
-        del out_w, out_b, out_full, time_embed_table, activated
-    else:
-        for i in range(num_blocks):
-            k = f"visual_transformer_blocks.{i}.modulation_table"
-            out[k] = raw.pop(k).float().contiguous()
-        out["out_layer.modulation_table"] = raw.pop("out_layer.modulation_table").float().contiguous()
+            out_w_key = "out_layer.modulation.out_layer.weight"
+            out_b_key = "out_layer.modulation.out_layer.bias"
+            out_w = reader.get(out_w_key).float()
+            consumed.add(out_w_key)
+            out_b = None
+            if out_b_key in all_keys:
+                out_b = reader.get(out_b_key).float()
+                consumed.add(out_b_key)
+            out_full = F.linear(activated, out_w, out_b)
+            model_dim = out_full.shape[-1] // 2
+            out["out_layer.modulation_table"] = out_full.view(-1, 2, model_dim).contiguous()
+            del out_w, out_b, out_full, time_embed_table, activated
+        else:
+            for i in range(num_blocks):
+                k = f"visual_transformer_blocks.{i}.modulation_table"
+                out[k] = reader.get(k).float().contiguous()
+                consumed.add(k)
+            out["out_layer.modulation_table"] = reader.get("out_layer.modulation_table").float().contiguous()
+            consumed.add("out_layer.modulation_table")
 
-    # 2. Fuse QKV per block if requested and not already fused
-    effective_fused_qkv = already_fused_qkv or fuse_qkv
-    if fuse_qkv and not already_fused_qkv:
-        for i in range(num_blocks):
-            pfx = f"visual_transformer_blocks.{i}.self_attention."
-            wq = raw.pop(pfx + "to_query.weight")
-            wk = raw.pop(pfx + "to_key.weight")
-            wv = raw.pop(pfx + "to_value.weight")
-            out[pfx + "to_qkv.weight"] = torch.cat((wq, wk, wv), dim=0).contiguous()
-            if (pfx + "to_query.bias") in raw:
-                bq = raw.pop(pfx + "to_query.bias")
-                bk = raw.pop(pfx + "to_key.bias")
-                bv = raw.pop(pfx + "to_value.bias")
-                out[pfx + "to_qkv.bias"] = torch.cat((bq, bk, bv), dim=0).contiguous()
-            del wq, wk, wv
+        # 2. Fuse QKV per block if requested and not already fused.
+        effective_fused_qkv = already_fused_qkv or fuse_qkv
+        if fuse_qkv and not already_fused_qkv:
+            for i in range(num_blocks):
+                pfx = f"visual_transformer_blocks.{i}.self_attention."
+                qk, kk, vk = pfx + "to_query.weight", pfx + "to_key.weight", pfx + "to_value.weight"
+                wq, wk, wv = reader.get(qk), reader.get(kk), reader.get(vk)
+                consumed.update((qk, kk, vk))
+                out[pfx + "to_qkv.weight"] = torch.cat((wq, wk, wv), dim=0).contiguous()
+                del wq, wk, wv
 
-    # 3. Copy remaining tensors untouched (preserving exact precision)
-    for k, v in raw.items():
-        if not torch.isfinite(v.float()).all():
-            raise ValueError(f"Non-finite values in source tensor {k}")
-        out[k] = v.contiguous()
-    raw.clear()
+                bqk, bkk, bvk = pfx + "to_query.bias", pfx + "to_key.bias", pfx + "to_value.bias"
+                if bqk in all_keys:
+                    bq, bk, bv = reader.get(bqk), reader.get(bkk), reader.get(bvk)
+                    consumed.update((bqk, bkk, bvk))
+                    out[pfx + "to_qkv.bias"] = torch.cat((bq, bk, bv), dim=0).contiguous()
+                    del bq, bk, bv
+
+        # 3. Copy remaining tensors untouched (preserving exact precision).
+        for k in sorted(all_keys - consumed):
+            v = reader.get(k)
+            if not torch.isfinite(v.float()).all():
+                raise ValueError(f"Non-finite values in source tensor {k}")
+            out[k] = v.contiguous()
 
     # Infer / normalize embedded config metadata
     model_dim = int(out["visual_embeddings.in_layer.weight"].shape[0])
@@ -369,7 +396,8 @@ def _quantize_layer_w4a8(
             )
         else:
             # Turing sm_75 fallback if container PyTorch lacks CUDA float8_e4m3fn cast:
-            # compute scales in FP32 on GPU, quantize s_rel to FP8 on CPU, then re-assign grid on GPU.
+            # symmetric=True with codebook=True always leaves correction=None, so quantizing
+            # s_rel to FP8 on CPU and re-assigning the grid on GPU matches the native codec exactly.
             packed_tmp, s_rel_f32, s_channel, correction, codebook = quantize_w4a8_weight(
                 w,
                 group_size=w4_group_size,
@@ -380,6 +408,7 @@ def _quantize_layer_w4a8(
                 seed=0,
                 codebook_mode=codebook_mode,
             )
+            assert correction is None, "Turing FP8 fallback assumes symmetric W4A8 (correction=None)"
             del packed_tmp
             s_rel_fp8_cpu = s_rel_f32.cpu().to(torch.float8_e4m3fn).contiguous()
             s_rel_grid = s_rel_fp8_cpu.float().to(device=device)
@@ -506,13 +535,15 @@ def run_quantized_export(
     w4_codebook_mode: str = "auto",
     error_threshold: float | None = None,
     overwrite: bool = False,
+    base_sha: str | None = None,
 ) -> dict[str, Any]:
-    """Quantize a folded BF16 checkpoint in parallel across ``devices`` with resumable staging."""
+    """Quantize a folded BF16 checkpoint in parallel across ``devices`` with per-device work queues."""
     if output_path.exists() and not overwrite:
         raise FileExistsError(f"Refusing to overwrite existing output: {output_path}")
 
     started = time.perf_counter()
-    base_sha = sha256_file(base_bf16_path)
+    if base_sha is None:
+        base_sha = sha256_file(base_bf16_path)
     with safe_open(str(base_bf16_path), framework="pt", device="cpu") as f:
         base_meta = dict(f.metadata() or {})
         all_keys = list(f.keys())
@@ -562,73 +593,85 @@ def run_quantized_export(
             else:
                 passthrough_keys.append(k)
 
-    def _process_one(idx: int, key: str) -> tuple[str, dict[str, Any]]:
-        dev = devices[idx % len(devices)]
-        dest = stage_dir / (hashlib.sha256(key.encode("utf-8")).hexdigest() + ".safetensors")
-        info_path = dest.with_suffix(".json")
-        if dest.exists() and info_path.exists():
-            record = json.loads(info_path.read_text())
-            if sha256_file(dest) != record["file_sha256"]:
-                raise ValueError(f"Staged tensor hash mismatch for {key}")
-            return key, record
-
-        with safe_open(str(base_bf16_path), framework="pt", device="cpu") as f:
-            weight_cpu = f.get_tensor(key)
-
-        if mode == "int8_convrot":
-            payload, record = _quantize_layer_int8_convrot(
-                key,
-                weight_cpu,
-                dev,
-                group_size=256,
-                mse_config=mse_cfg,
-                error_threshold=threshold,
-            )
-        elif mode == "w4a8":
-            payload, record = _quantize_layer_w4a8(
-                key,
-                weight_cpu,
-                dev,
-                w4_group_size=w4_group_size,
-                convrot_groupsize=256,
-                codebook_mode=w4_codebook_mode,
-                error_threshold=threshold,
-                cuda_fp8_cast_ok=cuda_fp8_map[dev],
-            )
-        else:
-            raise ValueError(f"Unsupported mode: {mode}")
-
-        tmp = dest.with_suffix(".tmp")
-        save_file(payload, str(tmp))
-        os.replace(tmp, dest)
-        record["file_sha256"] = sha256_file(dest)
-        info_path.write_text(json.dumps(record))
-        del weight_cpu, payload
-        return key, record
+    work_q: queue.Queue[str | None] = queue.Queue()
+    for k in quant_keys:
+        work_q.put(k)
+    for _ in devices:
+        work_q.put(None)
 
     records_by_key: dict[str, dict[str, Any]] = {}
-    max_workers = max(1, len(devices))
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = [pool.submit(_process_one, idx, k) for idx, k in enumerate(quant_keys)]
-        done_count = 0
-        for fut in as_completed(futures):
-            k, rec = fut.result()
-            records_by_key[k] = rec
-            done_count += 1
-            if done_count % 20 == 0 or done_count == len(quant_keys):
-                print(
-                    json.dumps(
-                        {
-                            "mode": mode,
-                            "progress": f"{done_count}/{len(quant_keys)}",
-                            "last_layer": k,
-                            "rel_l2": round(rec["rel_l2"], 6),
-                            "cosine": round(rec["cosine"], 6),
-                            "device": rec["device"],
-                        }
-                    ),
-                    flush=True,
-                )
+    progress_lock = threading.Lock()
+    done_count = 0
+
+    def _device_worker(dev: str) -> None:
+        nonlocal done_count
+        while True:
+            key = work_q.get()
+            if key is None:
+                return
+            dest = stage_dir / (hashlib.sha256(key.encode("utf-8")).hexdigest() + ".safetensors")
+            info_path = dest.with_suffix(".json")
+            if dest.exists() and info_path.exists():
+                record = json.loads(info_path.read_text())
+                if sha256_file(dest) != record["file_sha256"]:
+                    raise ValueError(f"Staged tensor hash mismatch for {key}")
+            else:
+                with safe_open(str(base_bf16_path), framework="pt", device="cpu") as f:
+                    weight_cpu = f.get_tensor(key)
+
+                if mode == "int8_convrot":
+                    payload, record = _quantize_layer_int8_convrot(
+                        key,
+                        weight_cpu,
+                        dev,
+                        group_size=256,
+                        mse_config=mse_cfg,
+                        error_threshold=threshold,
+                    )
+                elif mode == "w4a8":
+                    payload, record = _quantize_layer_w4a8(
+                        key,
+                        weight_cpu,
+                        dev,
+                        w4_group_size=w4_group_size,
+                        convrot_groupsize=256,
+                        codebook_mode=w4_codebook_mode,
+                        error_threshold=threshold,
+                        cuda_fp8_cast_ok=cuda_fp8_map[dev],
+                    )
+                else:
+                    raise ValueError(f"Unsupported mode: {mode}")
+
+                tmp = dest.with_suffix(".tmp")
+                save_file(payload, str(tmp))
+                os.replace(tmp, dest)
+                record["file_sha256"] = sha256_file(dest)
+                info_path.write_text(json.dumps(record))
+                del weight_cpu, payload
+
+            with progress_lock:
+                records_by_key[key] = record
+                done_count += 1
+                if done_count % 20 == 0 or done_count == len(quant_keys):
+                    print(
+                        json.dumps(
+                            {
+                                "mode": mode,
+                                "progress": f"{done_count}/{len(quant_keys)}",
+                                "last_layer": key,
+                                "rel_l2": round(record["rel_l2"], 6),
+                                "cosine": round(record["cosine"], 6),
+                                "device": record["device"],
+                            }
+                        ),
+                        flush=True,
+                    )
+
+    # One dedicated worker thread per GPU keeps all devices dynamically load-balanced.
+    with ThreadPoolExecutor(max_workers=max(1, len(devices))) as pool:
+        futs = [pool.submit(_device_worker, dev) for dev in devices]
+        for fut in futs:
+            fut.result()
 
     # Assemble final safetensors atomically (protected tensors preserved untouched from base BF16)
     out_tensors: dict[str, torch.Tensor] = {}
@@ -717,7 +760,19 @@ def main() -> None:
     parser.add_argument("--w4a8-output", type=Path, default=None, help="Output path for W4A8 G=16 safetensors")
     parser.add_argument("--devices", default="auto", help="Comma-separated devices (e.g. 'cuda:0,cuda:1') or 'auto'")
     parser.add_argument("--no-fuse-qkv", action="store_true", help="Keep separate to_query/to_key/to_value projections")
-    parser.add_argument("--mse-scales", action="store_true", help="Enable weight-MSE per-row scale search for INT8 ConvRot")
+    parser.add_argument(
+        "--mse-scales",
+        dest="mse_scales",
+        action="store_true",
+        default=True,
+        help="Enable weight-MSE per-row scale search for INT8 ConvRot (default: enabled)",
+    )
+    parser.add_argument(
+        "--no-mse-scales",
+        dest="mse_scales",
+        action="store_false",
+        help="Disable weight-MSE scale search (faster absmax INT8 ConvRot)",
+    )
     parser.add_argument("--w4-group-size", type=int, default=16, help="W4A8 group size (default: 16)")
     parser.add_argument("--w4-codebook-mode", default="auto", choices=("auto", "fixed", "fit"))
     parser.add_argument("--int8-threshold", type=float, default=0.02)
@@ -731,6 +786,7 @@ def main() -> None:
     print(json.dumps({"devices": devices, "fuse_qkv": not args.no_fuse_qkv, "mse_scales": args.mse_scales}), flush=True)
 
     # Stage 1: Folded (+ fused-QKV) BF16 base checkpoint
+    base_sha: str | None = None
     if not args.bf16_output.exists() or args.overwrite:
         t0 = time.perf_counter()
         shards, source_cfg = _discover_source_files(args.source)
@@ -743,13 +799,14 @@ def main() -> None:
         _write_atomic_safetensors(tensors, args.bf16_output, metadata)
         del tensors
         gc.collect()
+        base_sha = sha256_file(args.bf16_output)
         bf16_report = {
             "source_files": {p.name: sha256_file(p) for p in shards},
             "recipe": f"{RECIPE_VERSION}-bf16",
             **stats,
             "seconds": round(time.perf_counter() - t0, 2),
             "output_bytes": args.bf16_output.stat().st_size,
-            "output_sha256": sha256_file(args.bf16_output),
+            "output_sha256": base_sha,
         }
         args.bf16_output.with_suffix(".report.json").write_text(json.dumps(bf16_report, indent=2))
         print(
@@ -766,6 +823,7 @@ def main() -> None:
         )
     else:
         print(json.dumps({"reusing_existing_bf16": str(args.bf16_output)}), flush=True)
+        base_sha = sha256_file(args.bf16_output)
 
     # Stage 2: Hero INT8 ConvRot-256
     if args.int8_output is not None:
@@ -777,6 +835,7 @@ def main() -> None:
             mse_scales=args.mse_scales,
             error_threshold=args.int8_threshold,
             overwrite=args.overwrite,
+            base_sha=base_sha,
         )
         protected = verify_protected_tensors(args.bf16_output, args.int8_output)
         print(json.dumps({"verified_protected_tensors": protected, "file": args.int8_output.name}), flush=True)
@@ -792,6 +851,7 @@ def main() -> None:
             w4_codebook_mode=args.w4_codebook_mode,
             error_threshold=args.w4a8_threshold,
             overwrite=args.overwrite,
+            base_sha=base_sha,
         )
         protected = verify_protected_tensors(args.bf16_output, args.w4a8_output)
         print(json.dumps({"verified_protected_tensors": protected, "file": args.w4a8_output.name}), flush=True)

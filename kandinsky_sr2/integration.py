@@ -1,20 +1,22 @@
 """Explicit native ComfyUI loader for Kandinsky-ImageSR-2.0.
 
-Follows the ComfyUI-Fibo2-Native design: zero core edits, zero monkey-patching of
-``comfy.model_detection`` or ``comfy.supported_models``. Supports pre-folded
-native checkpoints (BF16, INT8 ConvRot, W4A8) as well as raw unconverted
-single-file or multi-shard Hugging Face checkpoints (auto-folded on load).
+Follows the zero-core-edit native architecture: zero edits to ComfyUI core and
+zero monkey-patching of ``comfy.model_detection`` or ``comfy.supported_models``.
+Supports single-file pre-folded native checkpoints (BF16, INT8 ConvRot, W4A8)
+as well as raw unconverted single-file checkpoints (auto-folded on load).
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import math
 from pathlib import Path
 from typing import Any
 
 import torch
 import torch.nn.functional as F
+from safetensors import safe_open
 
 import comfy.latent_formats
 import comfy.model_base
@@ -30,6 +32,16 @@ from .model import (
     DEFAULT_BAKED_TIMESTEPS,
     KandinskyImageSR2Transformer,
     VAE_SCALING_FACTOR,
+)
+
+_POSSIBLE_PREFIXES = ("model.diffusion_model.", "diffusion_model.", "transformer.")
+
+_REQUIRED_CORE_KEYS = (
+    "visual_embeddings.in_layer.weight",
+    "out_layer.out_layer.weight",
+    "visual_transformer_blocks.0.self_attention.query_norm.weight",
+    "visual_transformer_blocks.0.xattn_bias_table",
+    "visual_transformer_blocks.0.feed_forward.in_layer.weight",
 )
 
 
@@ -55,6 +67,23 @@ class KandinskyImageSR2Model(comfy.model_base.BaseModel):
             unet_model=KandinskyImageSR2Transformer,
         )
 
+    def _apply_model(self, *args, **kwargs):
+        raise RuntimeError(
+            "Kandinsky-ImageSR-2.0 is a deterministic 1-step upscaler. "
+            "Connect this MODEL to 'Kandinsky ImageSR 2.0 Upscale' "
+            "(optionally via 'Model Attention Backend'), not KSampler."
+        )
+
+    def memory_required(self, input_shape, cond_shapes={}):
+        # Measured per-tile activation footprint (~260-320 MiB at 128x128 in 16-bit),
+        # independent of ComfyUI's generic 3 GiB non-flash-attention fallback heuristic.
+        dtype = self.get_dtype_inference()
+        dtype_mult = comfy.model_management.dtype_size(dtype) / 2.0
+        bsz = max(1, int(input_shape[0]))
+        spatial = math.prod(input_shape[2:]) if len(input_shape) > 2 else (128 * 128)
+        scale = spatial / float(128 * 128)
+        return max(64 << 20, int(bsz * scale * dtype_mult * (320 << 20)))
+
 
 class KandinskyImageSR2Config(comfy.supported_models_base.BASE):
     unet_extra_config = {}
@@ -64,22 +93,59 @@ class KandinskyImageSR2Config(comfy.supported_models_base.BASE):
     memory_usage_factor = 1.25
 
 
+def _strip_key_prefix(keys: set[str]) -> set[str]:
+    for prefix in _POSSIBLE_PREFIXES:
+        if any(k.startswith(prefix) for k in keys):
+            return {k[len(prefix) :] if k.startswith(prefix) else k for k in keys}
+    return keys
+
+
 def _strip_prefix(sd: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    for prefix in ("model.diffusion_model.", "diffusion_model.", "transformer."):
+    for prefix in _POSSIBLE_PREFIXES:
         if any(k.startswith(prefix) for k in sd):
             return comfy.utils.state_dict_prefix_replace(sd, {prefix: ""}, filter_keys=False)
     return sd
 
 
-def fold_unconverted_modulation_inplace(sd: dict[str, torch.Tensor]) -> bool:
-    """Fold raw FP32 visual_modulation + out_layer.modulation into exact 19-entry tables.
+def _preflight_safetensors_header(path: Path) -> None:
+    """Validate checkpoint keys from the safetensors JSON header before reading gigabytes into RAM."""
+    if path.suffix.lower() != ".safetensors":
+        return
+    with safe_open(str(path), framework="pt", device="cpu") as f:
+        keys = _strip_key_prefix(set(f.keys()))
+    missing = [k for k in _REQUIRED_CORE_KEYS if k not in keys]
+    if missing:
+        raise ValueError(
+            f"{path.name} is not a Kandinsky-ImageSR-2.0 baked checkpoint "
+            f"(header missing required keys: {missing})"
+        )
+    has_folded = "visual_transformer_blocks.0.modulation_table" in keys
+    has_raw_mod = "visual_transformer_blocks.0.visual_modulation.out_layer.weight" in keys
+    if not has_folded:
+        if not has_raw_mod:
+            raise ValueError(
+                f"{path.name} is missing both modulation_table and visual_modulation weights."
+            )
+        if "time_embed_table" not in keys:
+            raise ValueError(
+                f"{path.name} is an unconverted checkpoint missing 'time_embed_table'."
+            )
 
-    Saves ~2.31 GB RAM/VRAM with 0% mathematical loss when loading unconverted
-    HF or single-file checkpoints. Returns True if folding was performed.
+
+def fold_unconverted_modulation_inplace(sd: dict[str, torch.Tensor]) -> bool:
+    """Fold raw FP32 visual_modulation + out_layer.modulation into compact FP32 19-entry tables.
+
+    Returns True if folding was performed.
     """
     if "visual_transformer_blocks.0.modulation_table" in sd:
         return False
+    has_raw_mod = "visual_transformer_blocks.0.visual_modulation.out_layer.weight" in sd
     if "time_embed_table" not in sd:
+        if has_raw_mod:
+            raise ValueError(
+                "Unconverted Kandinsky-ImageSR-2.0 checkpoint has visual_modulation weights "
+                "but is missing 'time_embed_table'."
+            )
         return False
 
     time_embed_table = sd.pop("time_embed_table").float()
@@ -132,14 +198,12 @@ def infer_model_config(
     sd: dict[str, torch.Tensor],
     metadata: dict[str, str] | None = None,
     fast_gelu_fusion: bool = False,
+    exact_mode: bool = False,
 ) -> dict[str, Any]:
     """Infer architecture hyperparameters safely from header metadata and tensor shapes."""
-    required = (
-        "visual_embeddings.in_layer.weight",
-        "out_layer.out_layer.weight",
-        "visual_transformer_blocks.0.self_attention.query_norm.weight",
-        "visual_transformer_blocks.0.xattn_bias_table",
-        "visual_transformer_blocks.0.feed_forward.in_layer.weight",
+    required = _REQUIRED_CORE_KEYS + (
+        "visual_transformer_blocks.0.modulation_table",
+        "out_layer.modulation_table",
     )
     missing = [k for k in required if k not in sd]
     if missing:
@@ -208,40 +272,57 @@ def infer_model_config(
         "scale_factor": tuple(float(v) for v in header_cfg.get("scale_factor", (1.0, 1.0, 1.0))),
         "fused_qkv": fused_qkv,
         "fast_gelu_fusion": bool(fast_gelu_fusion),
+        "exact_mode": bool(exact_mode),
     }
 
 
 def load_model(
     path: str | Path,
-    compute_dtype: torch.dtype = torch.bfloat16,
+    compute_dtype: torch.dtype | None = None,
     fast_gelu_fusion: bool = False,
+    exact_mode: bool = False,
 ) -> comfy.model_patcher.CoreModelPatcher:
     """Load a Kandinsky-ImageSR-2.0 checkpoint into a native ComfyUI CoreModelPatcher."""
-    sd, metadata = comfy.utils.load_torch_file(str(path), return_metadata=True)
+    ckpt_path = Path(path)
+    _preflight_safetensors_header(ckpt_path)
+
+    sd, metadata = comfy.utils.load_torch_file(str(ckpt_path), return_metadata=True)
     sd = _strip_prefix(sd)
     fast_disk = comfy.storage.state_dict_fast_disk(sd)
 
     folded_on_load = fold_unconverted_modulation_inplace(sd)
     if folded_on_load:
         logging.info(
-            "KandinskyImageSR2: folded raw FP32 visual_modulation into compact exact tables on load"
+            "KandinskyImageSR2: folded raw FP32 visual_modulation into compact FP32 tables on load"
         )
         # Newly materialized modulation_table tensors live in host RAM, not on fast_disk.
         fast_disk = False
 
-    unet_config = infer_model_config(sd, metadata=metadata, fast_gelu_fusion=fast_gelu_fusion)
+    unet_config = infer_model_config(
+        sd,
+        metadata=metadata,
+        fast_gelu_fusion=fast_gelu_fusion,
+        exact_mode=exact_mode,
+    )
     quant_config = _extract_quant_config(sd, metadata)
 
     load_device = comfy.model_management.get_torch_device()
     offload_device = comfy.model_management.unet_offload_device()
 
+    resolved_dtype = compute_dtype
+    if resolved_dtype is None:
+        resolved_dtype = comfy.model_management.unet_dtype(
+            device=load_device,
+            supported_dtypes=KandinskyImageSR2Config.supported_inference_dtypes,
+        )
+
     cfg = KandinskyImageSR2Config(unet_config)
-    cfg.set_inference_dtype(compute_dtype, None)
+    cfg.set_inference_dtype(resolved_dtype, None)
     if quant_config:
         cfg.quant_config = quant_config
         disabled = comfy.ops.get_disabled_quant_formats(load_device)
         cfg.custom_operations = comfy.ops.mixed_precision_ops(
-            quant_config, compute_dtype=compute_dtype, disabled=disabled
+            quant_config, compute_dtype=resolved_dtype, disabled=disabled
         )
     else:
         cfg.custom_operations = comfy.ops.manual_cast

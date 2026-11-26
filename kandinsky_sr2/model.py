@@ -1,8 +1,10 @@
 """Native ComfyUI model implementation for Kandinsky-ImageSR-2.0.
 
 Uses ComfyUI operations, comfy-kitchen fused AdaLN and in-place QK-RMSNorm+RoPE,
-fused linear+residual epilogues via ``comfy.ops.linear_input_act``, and opaque
-ComfyUI attention dispatch (``ComfyAttention`` / ``optimized_attention``).
+fused linear+residual epilogues via ``comfy.ops.linear_input_act``, optional
+Triton fused residual/bias+AdaLN epilogues (with eager fallback), ComfyUI
+dynamic-VBAR block prefetching, and opaque ComfyUI attention dispatch
+(``ComfyAttention`` / ``optimized_attention``).
 """
 
 from __future__ import annotations
@@ -23,6 +25,21 @@ from comfy.ldm.modules.attention import (
     ComfyAttention,
     optimized_attention,
 )
+
+try:
+    import comfy.model_prefetch as _model_prefetch
+except ImportError:
+    _model_prefetch = None
+
+try:
+    import triton
+    import triton.language as tl
+
+    _TRITON_AVAILABLE = True
+except ImportError:
+    triton = None
+    tl = None
+    _TRITON_AVAILABLE = False
 
 DEFAULT_BAKED_TIMESTEPS: tuple[float, ...] = (
     0.07,
@@ -58,10 +75,248 @@ LAYERNORM_EPS: float = 1e-5
 RMSNORM_EPS: float = float(torch.finfo(torch.float32).eps)
 
 
-def _get_freqs(dim: int, max_period: float = 10000.0, device: torch.device | None = None) -> torch.Tensor:
+def _get_ck():
+    if not getattr(comfy.quant_ops, "_CK_AVAILABLE", False):
+        return None
+    return getattr(comfy.quant_ops, "ck", None)
+
+
+def _has_ck_adaln(x: torch.Tensor) -> bool:
+    ck = _get_ck()
+    return (
+        ck is not None
+        and hasattr(ck, "adaln")
+        and x.is_cuda
+        and not comfy.model_management.in_training
+    )
+
+
+def _has_ck_rms_rope_(q: torch.Tensor, k: torch.Tensor) -> bool:
+    ck = _get_ck()
+    return (
+        ck is not None
+        and hasattr(ck, "rms_rope_")
+        and q.is_cuda
+        and not comfy.model_management.in_training
+        and not torch.is_grad_enabled()
+        and not q.requires_grad
+        and not k.requires_grad
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and q.shape[-1] >= 32
+        and q.shape[-1] % 32 == 0
+    )
+
+
+def _linear_supports_fused_residual(linear: nn.Module, x: torch.Tensor) -> bool:
+    """True when ``comfy.ops.linear_input_act`` genuinely fuses the residual epilogue."""
+    if not hasattr(comfy.ops, "linear_input_act") or comfy.model_management.in_training:
+        return False
+    if getattr(linear, "comfy_force_forward", False) or getattr(linear, "_full_precision_mm", False):
+        return False
+    weight = getattr(linear, "weight", None)
+    if isinstance(weight, comfy.quant_ops.QuantizedTensor):
+        return True
+    fp16_wanted = getattr(comfy.ops, "_fp16_linear_wanted", None)
+    if callable(fp16_wanted) and fp16_wanted(x):
+        return True
+    return False
+
+
+if _TRITON_AVAILABLE:
+
+    @triton.jit
+    def _fused_add_bias_adaln_kernel(
+        x_ptr,
+        bias_ptr,
+        scale_ptr,
+        shift_ptr,
+        y_ptr,
+        stride_x: tl.constexpr,
+        stride_y: tl.constexpr,
+        n_cols: tl.constexpr,
+        eps: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        cols = tl.arange(0, BLOCK_N)
+        mask = cols < n_cols
+
+        x_row_ptr = x_ptr + row * stride_x + cols
+        y_row_ptr = y_ptr + row * stride_y + cols
+
+        x_val = tl.load(x_row_ptr, mask=mask, other=0.0)
+        bias_val = tl.load(bias_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+
+        # Match reference `(x.float() + bias).to(x.dtype)` rounding before LayerNorm.
+        updated_typed = (x_val.to(tl.float32) + bias_val).to(x_val.dtype)
+        tl.store(x_row_ptr, updated_typed, mask=mask)
+
+        xf = updated_typed.to(tl.float32)
+        mean = tl.sum(xf, axis=0) / n_cols
+        centered = tl.where(mask, xf - mean, 0.0)
+        var = tl.sum(centered * centered, axis=0) / n_cols
+        rstd = tl.math.rsqrt(var + eps)
+
+        scale_val = tl.load(scale_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        shift_val = tl.load(shift_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        normed = centered * rstd * (scale_val + 1.0) + shift_val
+        tl.store(y_row_ptr, normed.to(x_val.dtype), mask=mask)
+
+    @triton.jit
+    def _fused_gated_residual_bias_adaln_kernel(
+        res_ptr,
+        out_ptr,
+        gate_ptr,
+        bias_ptr,
+        scale_ptr,
+        shift_ptr,
+        y_ptr,
+        stride_r: tl.constexpr,
+        stride_o: tl.constexpr,
+        stride_y: tl.constexpr,
+        n_cols: tl.constexpr,
+        eps: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        cols = tl.arange(0, BLOCK_N)
+        mask = cols < n_cols
+
+        r_row_ptr = res_ptr + row * stride_r + cols
+        o_row_ptr = out_ptr + row * stride_o + cols
+        y_row_ptr = y_ptr + row * stride_y + cols
+
+        res_val = tl.load(r_row_ptr, mask=mask, other=0.0)
+        out_val = tl.load(o_row_ptr, mask=mask, other=0.0)
+        gate_val = tl.load(gate_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+
+        # Match reference `(res.float() + gate * out.float()).type_as(res)` rounding.
+        step1 = (res_val.to(tl.float32) + gate_val * out_val.to(tl.float32)).to(res_val.dtype)
+        if HAS_BIAS:
+            bias_val = tl.load(bias_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            updated_typed = (step1.to(tl.float32) + bias_val).to(res_val.dtype)
+        else:
+            updated_typed = step1
+        tl.store(r_row_ptr, updated_typed, mask=mask)
+
+        xf = updated_typed.to(tl.float32)
+        mean = tl.sum(xf, axis=0) / n_cols
+        centered = tl.where(mask, xf - mean, 0.0)
+        var = tl.sum(centered * centered, axis=0) / n_cols
+        rstd = tl.math.rsqrt(var + eps)
+
+        scale_val = tl.load(scale_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        shift_val = tl.load(shift_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        normed = centered * rstd * (scale_val + 1.0) + shift_val
+        tl.store(y_row_ptr, normed.to(res_val.dtype), mask=mask)
+
+
+_TRITON_RUNTIME_OK = _TRITON_AVAILABLE
+
+
+def _can_use_triton_adaln(x: torch.Tensor) -> bool:
+    return (
+        _TRITON_RUNTIME_OK
+        and x.is_cuda
+        and not comfy.model_management.in_training
+        and not torch.is_grad_enabled()
+        and not x.requires_grad
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and x.is_contiguous()
+        and x.shape[-1] <= 8192
+    )
+
+
+def _add_bias_and_adaln(
+    x: torch.Tensor,
+    bias_1d: torch.Tensor,
+    scale_1d: torch.Tensor,
+    shift_1d: torch.Tensor,
+    *,
+    exact_mode: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute ``x_new = (x + bias)`` and ``y = adaln(x_new, scale, shift, 1e-5)`` in one pass."""
+    global _TRITON_RUNTIME_OK
+    if not exact_mode and _can_use_triton_adaln(x):
+        n_cols = x.shape[-1]
+        n_rows = x.numel() // n_cols
+        block_n = triton.next_power_of_2(n_cols)
+        y = torch.empty_like(x)
+        try:
+            _fused_add_bias_adaln_kernel[(n_rows,)](
+                x,
+                bias_1d.contiguous(),
+                scale_1d.contiguous(),
+                shift_1d.contiguous(),
+                y,
+                n_cols,
+                n_cols,
+                n_cols,
+                LAYERNORM_EPS,
+                BLOCK_N=block_n,
+            )
+            return x, y
+        except (OSError, RuntimeError):
+            _TRITON_RUNTIME_OK = False
+
+    x_new = (x.float() + bias_1d.view(1, 1, -1)).to(dtype=x.dtype)
+    y = _apply_adaln(x_new, scale_1d.view(1, 1, -1), shift_1d.view(1, 1, -1), exact_mode=exact_mode)
+    return x_new, y
+
+
+def _gated_residual_bias_and_adaln(
+    residual: torch.Tensor,
+    out: torch.Tensor,
+    gate_1d: torch.Tensor,
+    bias_1d: torch.Tensor | None,
+    scale_1d: torch.Tensor,
+    shift_1d: torch.Tensor,
+    *,
+    exact_mode: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute ``res_new = res + gate * out (+ bias)`` and ``y = adaln(res_new, scale, shift)``."""
+    global _TRITON_RUNTIME_OK
+    if not exact_mode and _can_use_triton_adaln(residual) and out.is_contiguous() and out.shape == residual.shape:
+        n_cols = residual.shape[-1]
+        n_rows = residual.numel() // n_cols
+        block_n = triton.next_power_of_2(n_cols)
+        y = torch.empty_like(residual)
+        has_bias = bias_1d is not None
+        bias_arg = bias_1d.contiguous() if has_bias else gate_1d.contiguous()
+        try:
+            _fused_gated_residual_bias_adaln_kernel[(n_rows,)](
+                residual,
+                out,
+                gate_1d.contiguous(),
+                bias_arg,
+                scale_1d.contiguous(),
+                shift_1d.contiguous(),
+                y,
+                n_cols,
+                n_cols,
+                n_cols,
+                n_cols,
+                LAYERNORM_EPS,
+                HAS_BIAS=has_bias,
+                BLOCK_N=block_n,
+            )
+            return residual, y
+        except (OSError, RuntimeError):
+            _TRITON_RUNTIME_OK = False
+
+    x_new = (residual.float() + gate_1d.view(1, 1, -1).float() * out.float()).to(dtype=residual.dtype)
+    if bias_1d is not None:
+        x_new = (x_new.float() + bias_1d.view(1, 1, -1)).to(dtype=residual.dtype)
+    y = _apply_adaln(x_new, scale_1d.view(1, 1, -1), shift_1d.view(1, 1, -1), exact_mode=exact_mode)
+    return x_new, y
+
+
+def _get_freqs_cpu(dim: int, max_period: float = 10000.0) -> torch.Tensor:
+    """Compute 1D RoPE frequencies on CPU to match Diffusers Kandinsky5RoPE3D bit-for-bit."""
     return torch.exp(
         -math.log(max_period)
-        * torch.arange(start=0, end=dim, device=device, dtype=torch.float32)
+        * torch.arange(start=0, end=dim, device="cpu", dtype=torch.float32)
         / dim
     )
 
@@ -75,18 +330,20 @@ def build_rope_3d(
     max_period: float = 10000.0,
     device: torch.device | None = None,
 ) -> torch.Tensor:
-    """Build interleaved 3D RoPE matrix matching Kandinsky5RoPE3D.
+    """Build interleaved 3D RoPE matrix matching Diffusers Kandinsky5RoPE3D.
 
-    Returns shape ``[1, duration * height * width, 1, head_dim // 2, 2, 2]`` in FP32,
-    directly compatible with ``comfy.quant_ops.ck.rms_rope_`` on token-major ``[B, N, H, D]``.
+    Frequencies and trig tables are constructed on CPU in FP32 so CUDA and CPU
+    never diverge by 1 ULP in ``exp``/``cos``/``sin``, then transferred once to
+    ``device``. Returns shape ``[1, duration * height * width, 1, head_dim // 2, 2, 2]``
+    in FP32, directly compatible with ``comfy.quant_ops.ck.rms_rope_``.
     """
-    pos_t = torch.arange(duration, device=device, dtype=torch.float32) / float(scale_factor[0])
-    pos_h = torch.arange(height, device=device, dtype=torch.float32) / float(scale_factor[1])
-    pos_w = torch.arange(width, device=device, dtype=torch.float32) / float(scale_factor[2])
+    pos_t = torch.arange(duration, device="cpu", dtype=torch.float32) / float(scale_factor[0])
+    pos_h = torch.arange(height, device="cpu", dtype=torch.float32) / float(scale_factor[1])
+    pos_w = torch.arange(width, device="cpu", dtype=torch.float32) / float(scale_factor[2])
 
-    args_t = torch.outer(pos_t, _get_freqs(int(axes_dims[0]) // 2, max_period, device=device))
-    args_h = torch.outer(pos_h, _get_freqs(int(axes_dims[1]) // 2, max_period, device=device))
-    args_w = torch.outer(pos_w, _get_freqs(int(axes_dims[2]) // 2, max_period, device=device))
+    args_t = torch.outer(pos_t, _get_freqs_cpu(int(axes_dims[0]) // 2, max_period))
+    args_h = torch.outer(pos_h, _get_freqs_cpu(int(axes_dims[1]) // 2, max_period))
+    args_w = torch.outer(pos_w, _get_freqs_cpu(int(axes_dims[2]) // 2, max_period))
 
     args = torch.cat(
         (
@@ -99,13 +356,21 @@ def build_rope_3d(
     cosine = torch.cos(args)
     sine = torch.sin(args)
     rope = torch.stack((cosine, -sine, sine, cosine), dim=-1)
-    rope = rope.view(1, duration * height * width, 1, -1, 2, 2)
-    return rope.contiguous()
+    rope = rope.view(1, duration * height * width, 1, -1, 2, 2).contiguous()
+    if device is not None and torch.device(device).type != "cpu":
+        rope = rope.to(device=device)
+    return rope
 
 
-def _apply_adaln(x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor) -> torch.Tensor:
+def _apply_adaln(
+    x: torch.Tensor,
+    scale: torch.Tensor,
+    shift: torch.Tensor,
+    *,
+    exact_mode: bool = False,
+) -> torch.Tensor:
     """Adaptive LayerNorm with eps=1e-5 matching PyTorch nn.LayerNorm."""
-    if comfy.quant_ops._CK_AVAILABLE and not comfy.model_management.in_training:
+    if not exact_mode and _has_ck_adaln(x):
         scale_t = scale.to(device=x.device, dtype=x.dtype)
         shift_t = shift.to(device=x.device, dtype=x.dtype)
         return comfy.quant_ops.ck.adaln(x, scale_t, shift_t, LAYERNORM_EPS)
@@ -125,26 +390,29 @@ def _apply_qk_norm_rope(
     freqs_cis: torch.Tensor,
     query_norm: nn.Module,
     key_norm: nn.Module,
+    *,
+    exact_mode: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-head RMSNorm + interleaved 3D RoPE on token-major [B, N, H, D] tensors."""
-    can_use_kitchen = (
-        comfy.quant_ops._CK_AVAILABLE
-        and not comfy.model_management.in_training
-        and q.dtype in (torch.bfloat16, torch.float16)
-        and q.shape[-1] >= 32
-        and q.shape[-1] % 32 == 0
-    )
-    if can_use_kitchen:
+    if not exact_mode and _has_ck_rms_rope_(q, k):
         with query_norm.cast_weight(q) as (q_scale, _), key_norm.cast_weight(k) as (k_scale, _):
             comfy.quant_ops.ck.rms_rope_(q, k, freqs_cis, q_scale, k_scale, RMSNORM_EPS)
         return q, k
 
     with query_norm.cast_weight(q) as (q_scale, _), key_norm.cast_weight(k) as (k_scale, _):
-        q_f = F.rms_norm(q.float(), (q.shape[-1],), q_scale.float(), RMSNORM_EPS)
-        k_f = F.rms_norm(k.float(), (k.shape[-1],), k_scale.float(), RMSNORM_EPS)
-    q_out = _apply_rope_eager(q_f, freqs_cis).to(dtype=q.dtype)
-    k_out = _apply_rope_eager(k_f, freqs_cis).to(dtype=k.dtype)
+        # Match Diffusers Kandinsky5AttnProcessor: round normalized Q/K to input dtype before RoPE.
+        q_normed = F.rms_norm(q.float(), (q.shape[-1],), q_scale.float(), RMSNORM_EPS).to(dtype=q.dtype)
+        k_normed = F.rms_norm(k.float(), (k.shape[-1],), k_scale.float(), RMSNORM_EPS).to(dtype=k.dtype)
+    q_out = _apply_rope_eager(q_normed, freqs_cis)
+    k_out = _apply_rope_eager(k_normed, freqs_cis)
     return q_out, k_out
+
+
+def _select_table_row(table: torch.Tensor, idx_scalar: int, device: torch.device) -> torch.Tensor:
+    """Slice one row before H2D transfer so offloaded tables only copy 1/19th over PCIe."""
+    if table.device == device:
+        return table[idx_scalar]
+    return table[idx_scalar].to(device=device, non_blocking=device.type == "cuda")
 
 
 class VisualEmbeddings(nn.Module):
@@ -217,12 +485,12 @@ class KandinskyImageSR2Attention(nn.Module):
             num_channels, num_channels, bias=True, device=device, dtype=dtype
         )
 
-    def forward(
+    def compute_attention_out(
         self,
         x: torch.Tensor,
         freqs_cis: torch.Tensor,
-        residual: torch.Tensor,
-        residual_scale: torch.Tensor,
+        *,
+        exact_mode: bool = False,
         transformer_options: dict | None = None,
     ) -> torch.Tensor:
         bsz, seq_len, _ = x.shape
@@ -236,12 +504,14 @@ class KandinskyImageSR2Attention(nn.Module):
             k = self.to_key(x).view(bsz, seq_len, self.num_heads, self.head_dim)
             v = self.to_value(x).view(bsz, seq_len, self.num_heads, self.head_dim)
 
-        q, k = _apply_qk_norm_rope(q, k, freqs_cis, self.query_norm, self.key_norm)
+        q, k = _apply_qk_norm_rope(
+            q, k, freqs_cis, self.query_norm, self.key_norm, exact_mode=exact_mode
+        )
 
         q_c = AttentionTensorContainer(q.transpose(1, 2))
         k_c = AttentionTensorContainer(k.transpose(1, 2))
         v_c = AttentionTensorContainer(v.transpose(1, 2))
-        attn_out = optimized_attention(
+        return optimized_attention(
             q_c,
             k_c,
             v_c,
@@ -250,7 +520,21 @@ class KandinskyImageSR2Attention(nn.Module):
             skip_reshape=True,
             transformer_options=transformer_options or {},
         )
-        if residual_scale.ndim == 1:
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        freqs_cis: torch.Tensor,
+        residual: torch.Tensor,
+        residual_scale: torch.Tensor,
+        *,
+        exact_mode: bool = False,
+        transformer_options: dict | None = None,
+    ) -> torch.Tensor:
+        attn_out = self.compute_attention_out(
+            x, freqs_cis, exact_mode=exact_mode, transformer_options=transformer_options
+        )
+        if not exact_mode and residual_scale.ndim == 1 and _linear_supports_fused_residual(self.out_layer, attn_out):
             return comfy.ops.linear_input_act(
                 self.out_layer,
                 attn_out,
@@ -258,7 +542,11 @@ class KandinskyImageSR2Attention(nn.Module):
                 residual=residual,
                 residual_scale=residual_scale,
             )
-        return torch.addcmul(residual, self.out_layer(attn_out), residual_scale)
+        out = self.out_layer(attn_out)
+        if exact_mode:
+            scale_f = residual_scale.view(1, 1, -1).float() if residual_scale.ndim == 1 else residual_scale.float()
+            return (residual.float() + scale_f * out.float()).to(dtype=residual.dtype)
+        return torch.addcmul(residual, out, residual_scale)
 
 
 class KandinskyImageSR2FeedForward(nn.Module):
@@ -279,10 +567,12 @@ class KandinskyImageSR2FeedForward(nn.Module):
         x: torch.Tensor,
         residual: torch.Tensor,
         residual_scale: torch.Tensor,
+        *,
         fast_gelu: bool = False,
+        exact_mode: bool = False,
     ) -> torch.Tensor:
         hidden = self.in_layer(x)
-        if residual_scale.ndim == 1:
+        if not exact_mode and residual_scale.ndim == 1 and _linear_supports_fused_residual(self.out_layer, hidden):
             if fast_gelu:
                 return comfy.ops.linear_input_act(
                     self.out_layer,
@@ -299,8 +589,12 @@ class KandinskyImageSR2FeedForward(nn.Module):
                 residual=residual,
                 residual_scale=residual_scale,
             )
-        hidden = F.gelu(hidden, approximate="tanh" if fast_gelu else "none")
-        return torch.addcmul(residual, self.out_layer(hidden), residual_scale)
+        hidden = F.gelu(hidden, approximate="tanh" if (fast_gelu and not exact_mode) else "none")
+        out = self.out_layer(hidden)
+        if exact_mode:
+            scale_f = residual_scale.view(1, 1, -1).float() if residual_scale.ndim == 1 else residual_scale.float()
+            return (residual.float() + scale_f * out.float()).to(dtype=residual.dtype)
+        return torch.addcmul(residual, out, residual_scale)
 
 
 class KandinskyImageSR2Block(nn.Module):
@@ -329,7 +623,7 @@ class KandinskyImageSR2Block(nn.Module):
         self.feed_forward = KandinskyImageSR2FeedForward(
             model_dim, ff_dim, device=device, dtype=dtype, operations=operations
         )
-        # Bit-exact folded visual_modulation(time_embed_table): [T, 6, model_dim]
+        # Precomputed visual_modulation(time_embed_table) in FP32: [T, 6, model_dim]
         # Order along dim 1: (sa_shift, sa_scale, sa_gate, ff_shift, ff_scale, ff_gate)
         self.register_buffer(
             "modulation_table",
@@ -345,53 +639,105 @@ class KandinskyImageSR2Block(nn.Module):
         visual_embed: torch.Tensor,
         freqs_cis: torch.Tensor,
         timestep_indices: torch.Tensor,
+        *,
         uniform_timestep: bool = False,
+        uniform_idx: int = 0,
         fast_gelu: bool = False,
+        exact_mode: bool = False,
         transformer_options: dict | None = None,
     ) -> torch.Tensor:
         dtype = visual_embed.dtype
+        dev = visual_embed.device
+
         if uniform_timestep:
-            mod = self.modulation_table.to(device=visual_embed.device)[timestep_indices[0]]  # [6, D]
+            mod = _select_table_row(self.modulation_table, uniform_idx, dev)  # [6, D] FP32
             sa_shift, sa_scale, sa_gate, ff_shift, ff_scale, ff_gate = mod.unbind(dim=0)
-            sa_scale_arg = sa_scale.view(1, 1, -1)
-            sa_shift_arg = sa_shift.view(1, 1, -1)
-            sa_gate_arg = sa_gate.to(dtype=dtype).contiguous()  # 1D [D] for CUTLASS fused residual epilogue
-            ff_scale_arg = ff_scale.view(1, 1, -1)
-            ff_shift_arg = ff_shift.view(1, 1, -1)
-            ff_gate_arg = ff_gate.to(dtype=dtype).contiguous()  # 1D [D]
-            baked_bias = self.xattn_bias_table.to(device=visual_embed.device)[timestep_indices[0]].view(1, 1, -1)
-        else:
-            mod = self.modulation_table.to(device=visual_embed.device).index_select(0, timestep_indices)
-            sa_shift, sa_scale, sa_gate, ff_shift, ff_scale, ff_gate = mod.unbind(dim=1)
-            sa_scale_arg = sa_scale.unsqueeze(1)
-            sa_shift_arg = sa_shift.unsqueeze(1)
-            sa_gate_arg = sa_gate.to(dtype=dtype).unsqueeze(1)
-            ff_scale_arg = ff_scale.unsqueeze(1)
-            ff_shift_arg = ff_shift.unsqueeze(1)
-            ff_gate_arg = ff_gate.to(dtype=dtype).unsqueeze(1)
-            baked_bias = (
-                self.xattn_bias_table.to(device=visual_embed.device)
-                .index_select(0, timestep_indices)
-                .unsqueeze(1)
+            baked_bias = _select_table_row(self.xattn_bias_table, uniform_idx, dev)  # [D] FP32
+
+            sa_in = _apply_adaln(
+                visual_embed,
+                sa_scale.view(1, 1, -1),
+                sa_shift.view(1, 1, -1),
+                exact_mode=exact_mode,
             )
 
-        sa_in = _apply_adaln(visual_embed, sa_scale_arg, sa_shift_arg)
+            # Quantized INT8/W4A8: fuse residual inside CUTLASS epilogue, then fuse bias+AdaLN in Triton.
+            # Dense BF16: linear_input_act does not fuse residual, so fuse gate*out + residual + bias + AdaLN in Triton!
+            sa_fused_residual = (
+                not exact_mode and _linear_supports_fused_residual(self.self_attention.out_layer, sa_in)
+            )
+            if sa_fused_residual:
+                visual_embed = self.self_attention(
+                    sa_in,
+                    freqs_cis,
+                    residual=visual_embed,
+                    residual_scale=sa_gate.to(dtype=dtype).contiguous(),
+                    exact_mode=False,
+                    transformer_options=transformer_options,
+                )
+                visual_embed, ff_in = _add_bias_and_adaln(
+                    visual_embed, baked_bias, ff_scale, ff_shift, exact_mode=False
+                )
+            elif not exact_mode and _can_use_triton_adaln(visual_embed):
+                attn_out = self.self_attention.compute_attention_out(
+                    sa_in, freqs_cis, exact_mode=False, transformer_options=transformer_options
+                )
+                sa_out = self.self_attention.out_layer(attn_out)
+                visual_embed, ff_in = _gated_residual_bias_and_adaln(
+                    visual_embed, sa_out, sa_gate, baked_bias, ff_scale, ff_shift, exact_mode=False
+                )
+            else:
+                visual_embed = self.self_attention(
+                    sa_in,
+                    freqs_cis,
+                    residual=visual_embed,
+                    residual_scale=sa_gate.to(dtype=dtype).contiguous(),
+                    exact_mode=exact_mode,
+                    transformer_options=transformer_options,
+                )
+                visual_embed = (visual_embed.float() + baked_bias.view(1, 1, -1)).to(dtype=dtype)
+                ff_in = _apply_adaln(
+                    visual_embed,
+                    ff_scale.view(1, 1, -1),
+                    ff_shift.view(1, 1, -1),
+                    exact_mode=exact_mode,
+                )
+
+            return self.feed_forward(
+                ff_in,
+                residual=visual_embed,
+                residual_scale=ff_gate.to(dtype=dtype).contiguous(),
+                fast_gelu=fast_gelu,
+                exact_mode=exact_mode,
+            )
+
+        mod = self.modulation_table.to(device=dev).index_select(0, timestep_indices)
+        sa_shift, sa_scale, sa_gate, ff_shift, ff_scale, ff_gate = mod.unbind(dim=1)
+        baked_bias = (
+            self.xattn_bias_table.to(device=dev).index_select(0, timestep_indices).unsqueeze(1)
+        )
+
+        sa_in = _apply_adaln(
+            visual_embed, sa_scale.unsqueeze(1), sa_shift.unsqueeze(1), exact_mode=exact_mode
+        )
         visual_embed = self.self_attention(
             sa_in,
             freqs_cis,
             residual=visual_embed,
-            residual_scale=sa_gate_arg,
+            residual_scale=sa_gate.to(dtype=dtype).unsqueeze(1),
+            exact_mode=exact_mode,
             transformer_options=transformer_options,
         )
-
         visual_embed = (visual_embed.float() + baked_bias).to(dtype=dtype)
-
-        ff_in = _apply_adaln(visual_embed, ff_scale_arg, ff_shift_arg)
+        ff_in = _apply_adaln(
+            visual_embed, ff_scale.unsqueeze(1), ff_shift.unsqueeze(1), exact_mode=exact_mode
+        )
         return self.feed_forward(
             ff_in,
             residual=visual_embed,
-            residual_scale=ff_gate_arg,
+            residual_scale=ff_gate.to(dtype=dtype).unsqueeze(1),
             fast_gelu=fast_gelu,
+            exact_mode=exact_mode,
         )
 
 
@@ -425,10 +771,29 @@ class OutLayer(nn.Module):
         visual_embed: torch.Tensor,
         visual_shape: tuple[int, int, int, int],
         timestep_indices: torch.Tensor,
+        *,
+        uniform_timestep: bool = False,
+        uniform_idx: int = 0,
+        exact_mode: bool = False,
     ) -> torch.Tensor:
-        mod = self.modulation_table.to(device=visual_embed.device).index_select(0, timestep_indices)
-        shift, scale = mod.unbind(dim=1)
-        visual_embed = _apply_adaln(visual_embed, scale.unsqueeze(1), shift.unsqueeze(1))
+        if uniform_timestep:
+            mod = _select_table_row(self.modulation_table, uniform_idx, visual_embed.device)
+            shift, scale = mod.unbind(dim=0)
+            visual_embed = _apply_adaln(
+                visual_embed,
+                scale.view(1, 1, -1),
+                shift.view(1, 1, -1),
+                exact_mode=exact_mode,
+            )
+        else:
+            mod = self.modulation_table.to(device=visual_embed.device).index_select(0, timestep_indices)
+            shift, scale = mod.unbind(dim=1)
+            visual_embed = _apply_adaln(
+                visual_embed,
+                scale.unsqueeze(1),
+                shift.unsqueeze(1),
+                exact_mode=exact_mode,
+            )
         x = self.out_layer(visual_embed)
 
         bsz, dur, height, width = visual_shape
@@ -445,7 +810,7 @@ class OutLayer(nn.Module):
 
 
 class KandinskyImageSR2Transformer(nn.Module):
-    """Hyper-optimized native Kandinsky-ImageSR-2.0 visual DiT."""
+    """Native ComfyUI Kandinsky-ImageSR-2.0 visual DiT."""
 
     def __init__(
         self,
@@ -461,6 +826,7 @@ class KandinskyImageSR2Transformer(nn.Module):
         scale_factor: Sequence[float] = (1.0, 1.0, 1.0),
         fused_qkv: bool = True,
         fast_gelu_fusion: bool = False,
+        exact_mode: bool = False,
         dtype=None,
         device=None,
         operations=None,
@@ -480,6 +846,7 @@ class KandinskyImageSR2Transformer(nn.Module):
         self.scale_factor = tuple(float(v) for v in scale_factor)
         self.fused_qkv = bool(fused_qkv)
         self.fast_gelu_fusion = bool(fast_gelu_fusion)
+        self.exact_mode = bool(exact_mode)
         self.dtype = dtype
 
         num_t = len(self.baked_timesteps)
@@ -560,6 +927,8 @@ class KandinskyImageSR2Transformer(nn.Module):
         uniform_timestep = bool(
             timestep_indices.numel() == 1 or (timestep_indices == timestep_indices[0]).all().item()
         )
+        uniform_idx = int(timestep_indices[0].item()) if uniform_timestep else 0
+
         visual_embed = self.visual_embeddings(x)
         visual_shape = (
             bsz,
@@ -579,21 +948,58 @@ class KandinskyImageSR2Transformer(nn.Module):
                 device=x.device,
             )
 
-        fast_gelu = bool(opts.get("fast_gelu_fusion", self.fast_gelu_fusion))
+        exact_mode = bool(opts.get("exact_mode", self.exact_mode))
+        fast_gelu = False if exact_mode else bool(opts.get("fast_gelu_fusion", self.fast_gelu_fusion))
         opts["total_blocks"] = self.num_visual_blocks
         opts["block_type"] = "visual"
-        for i, block in enumerate(self.visual_transformer_blocks):
-            opts["block_index"] = i
-            visual_embed = block(
+
+        prefetch_queue = None
+        if (
+            _model_prefetch is not None
+            and x.device.type == "cuda"
+            and opts.get("prefetch_dynamic_vbars", True)
+        ):
+            prefetch_opts = dict(opts)
+            prefetch_opts["prefetch_dynamic_vbars"] = True
+            units = list(self.visual_transformer_blocks) + [self.out_layer]
+            prefetch_queue = _model_prefetch.make_prefetch_queue(units, x.device, prefetch_opts)
+
+        try:
+            for i, block in enumerate(self.visual_transformer_blocks):
+                opts["block_index"] = i
+                if prefetch_queue is not None:
+                    _model_prefetch.prefetch_queue_pop(
+                        prefetch_queue, x.device, block, visual_embed.dtype
+                    )
+                visual_embed = block(
+                    visual_embed,
+                    freqs_cis,
+                    timestep_indices,
+                    uniform_timestep=uniform_timestep,
+                    uniform_idx=uniform_idx,
+                    fast_gelu=fast_gelu,
+                    exact_mode=exact_mode,
+                    transformer_options=opts,
+                )
+
+            if prefetch_queue is not None:
+                _model_prefetch.prefetch_queue_pop(
+                    prefetch_queue, x.device, self.out_layer, visual_embed.dtype
+                )
+            out = self.out_layer(
                 visual_embed,
-                freqs_cis,
+                visual_shape,
                 timestep_indices,
                 uniform_timestep=uniform_timestep,
-                fast_gelu=fast_gelu,
-                transformer_options=opts,
+                uniform_idx=uniform_idx,
+                exact_mode=exact_mode,
             )
+        finally:
+            if prefetch_queue is not None and len(prefetch_queue) > 0:
+                if len(prefetch_queue) > 2:
+                    del prefetch_queue[1:-1]
+                _model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, None)
 
-        out = self.out_layer(visual_embed, visual_shape, timestep_indices)
         if original_dims == 4:
             out = out.squeeze(2)
         return out

@@ -1,9 +1,9 @@
 """Full-width 1-block (model_dim=2560, ff_dim=10240, head_dim=128, M=4096) CUDA validator.
 
 Tests real Kandinsky-ImageSR-2.0 linear shapes on GPU (no model downloads):
-  - Folded + fused-QKV BF16 vs INT8 ConvRot (+MSE) vs W4A8 (G=16)
+  - Exact BF16 vs Triton-fused BF16 vs INT8 ConvRot (+MSE) vs W4A8 (G=16)
   - Verifies native comfy-kitchen CUDA dispatch (`ck.adaln`, `ck.rms_rope_`,
-    `int8_linear` ConvRot-256, `w4a8_int8_linear` chunked, `linear_input_act`)
+    `int8_linear` ConvRot-256, `w4a8_int8_linear`, `linear_input_act`) and Triton epilogues
   - Reports synthetic 1-block parity, latency and peak VRAM separately from
     full 50-block real-model acceptance.
 """
@@ -22,18 +22,22 @@ from safetensors.torch import save_file
 
 ROOT = Path(__file__).resolve().parents[1]
 COMFY_ROOT = ROOT.parents[1]
-QUANTIZER_ROOT = COMFY_ROOT.parent / "comfyui_quantizer_v2"
-for p in (str(ROOT), str(COMFY_ROOT), str(QUANTIZER_ROOT)):
+for p in (str(ROOT), str(COMFY_ROOT)):
     if p not in sys.path:
         sys.path.insert(0, p)
+
+try:
+    import native_quantizer  # noqa: F401
+except ImportError:
+    _sibling_quant = COMFY_ROOT.parent / "comfyui_quantizer_v2"
+    if _sibling_quant.is_dir() and str(_sibling_quant) not in sys.path:
+        sys.path.insert(0, str(_sibling_quant))
 
 import comfy.options
 
 comfy.options.enable_args_parsing()
 sys.argv = [sys.argv[0]]
 
-import comfy.ops
-import comfy.quant_ops
 from kandinsky_sr2.integration import load_model
 from kandinsky_sr2.model import DEFAULT_BAKED_TIMESTEPS, build_rope_3d
 from scripts.quantize import run_quantized_export, verify_protected_tensors
@@ -101,19 +105,24 @@ def main() -> None:
         freqs = build_rope_3d(1, 64, 64, axes_dims=(32, 48, 48), device=device)
 
         outputs = {}
-        for label, ckpt, fast_gelu in [
-            ("bf16_exact", bf16_path, False),
-            ("int8_convrot_exact", int8_path, False),
-            ("int8_convrot_fast_gelu", int8_path, True),
-            ("w4a8_exact", w4a8_path, False),
-            ("w4a8_fast_gelu", w4a8_path, True),
+        for label, ckpt, fast_gelu, exact_mode in [
+            ("bf16_exact_unfused", bf16_path, False, True),
+            ("bf16_fused_triton", bf16_path, False, False),
+            ("int8_convrot_fused", int8_path, False, False),
+            ("int8_convrot_fast_gelu", int8_path, True, False),
+            ("w4a8_fused", w4a8_path, False, False),
+            ("w4a8_fast_gelu", w4a8_path, True, False),
         ]:
-            patcher = load_model(ckpt, compute_dtype=torch.bfloat16, fast_gelu_fusion=fast_gelu)
+            patcher = load_model(
+                ckpt,
+                compute_dtype=torch.bfloat16,
+                fast_gelu_fusion=fast_gelu,
+                exact_mode=exact_mode,
+            )
             dit = patcher.model.diffusion_model.to(device)
             if device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(device)
                 torch.cuda.synchronize(device)
-            # Warmup
             with torch.no_grad():
                 y = dit(x, t_idx, freqs_cis=freqs)
             if device.type == "cuda":
@@ -128,14 +137,14 @@ def main() -> None:
             ms = (time.perf_counter() - t0) * 1000.0 / repeats
             peak_mb = torch.cuda.max_memory_allocated(device) / (1024**2) if device.type == "cuda" else 0.0
             outputs[label] = y.float().cpu()
-            cos = F.cosine_similarity(outputs["bf16_exact"].flatten(), outputs[label].flatten(), dim=0).item()
+            cos = F.cosine_similarity(outputs["bf16_exact_unfused"].flatten(), outputs[label].flatten(), dim=0).item()
             print(
                 json.dumps(
                     {
                         "variant": label,
                         "ms_per_block": round(ms, 2),
                         "peak_mb": round(peak_mb, 1),
-                        "cosine_vs_bf16": round(cos, 6),
+                        "cosine_vs_exact_bf16": round(cos, 6),
                     }
                 )
             )
@@ -143,8 +152,9 @@ def main() -> None:
             if device.type == "cuda":
                 torch.cuda.empty_cache()
 
-        assert F.cosine_similarity(outputs["bf16_exact"].flatten(), outputs["int8_convrot_exact"].flatten(), dim=0) > 0.995
-        assert F.cosine_similarity(outputs["bf16_exact"].flatten(), outputs["w4a8_exact"].flatten(), dim=0) > 0.97
+        assert F.cosine_similarity(outputs["bf16_exact_unfused"].flatten(), outputs["bf16_fused_triton"].flatten(), dim=0) > 0.9999
+        assert F.cosine_similarity(outputs["bf16_exact_unfused"].flatten(), outputs["int8_convrot_fused"].flatten(), dim=0) > 0.995
+        assert F.cosine_similarity(outputs["bf16_exact_unfused"].flatten(), outputs["w4a8_fused"].flatten(), dim=0) > 0.97
         print("Synthetic full-width 1-block validation PASSED.")
 
 

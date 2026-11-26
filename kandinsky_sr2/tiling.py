@@ -1,22 +1,20 @@
-"""Boundary-aware Hanning tiling and 3-stage VRAM-optimal runner for Kandinsky-ImageSR-2.0.
+"""Boundary-aware Hanning tiling and batch-wide 3-stage runner for Kandinsky-ImageSR-2.0.
 
-Stage 1: Load FLUX.1 VAE resident on GPU once -> exact BF16 encode all bicubic 1024x1024 tiles -> CPU latents.
-Stage 2: Load DiT once via ComfyUI model_management -> run all tiles back-to-back -> Euler step.
-Stage 3: Free DiT VRAM if needed -> load FLUX.1 VAE resident once -> fast comfy-kitchen fused_norm +
-         fp16_conv3d decode (single-pass latent-space Hanning blend or pixel-space blend) -> CPU crop.
-
-Eliminates:
-  - ComfyUI's memory_used_decode overestimation leaving 0 MB of the 160 MB VAE on GPU,
-  - Per-tile OOM fallback into ComfyUI's 3-pass decode_tiled_ (~6.5s/tile -> ~0.73s/tile),
-  - Redundant overlap decoding in multi-tile upscales (latent-space Hanning blend -> ~3.8s for 2048px at 645 MB peak).
+Stage 1: Load FLUX.1 VAE resident on GPU once -> exact encode all tiles across the batch -> CPU latents.
+Stage 2: Load DiT once via ComfyUI model_management -> run all tiles across the batch -> Euler step.
+Stage 3: Free DiT VRAM if needed -> load FLUX.1 VAE resident once -> decode via a non-mutating
+         shallow module view (comfy_cast_weights=True, never modifying shared VAE parameters).
 """
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+import copy
+import logging
 import math
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 import comfy.model_management
@@ -26,19 +24,22 @@ import comfy.utils
 from .model import (
     CREATIVITY_TIMESTEPS,
     DEFAULT_TIMESTEPS,
+    KandinskyImageSR2Transformer,
     VAE_SCALING_FACTOR,
     build_rope_3d,
 )
 
 VAE_DECODE_MODES = (
-    "fast_latent_blend",
     "fast_pixel_blend",
-    "exact_bf16_pixel_blend",
+    "fast_latent_blend",
+    "bf16_fused_pixel_blend",
+    "exact_stock_pixel_blend",
 )
 
-# Sweet-spot single-pass decode tile in latent pixels (96*8 = 768px, ~645 MB peak VRAM on CUDA).
-_FAST_DECODE_TILE_LAT = 96
-_FAST_DECODE_OVERLAP_LAT = 12
+# Backwards-compatible alias for saved workflows created before mode cleanup.
+_VAE_DECODE_MODE_ALIASES = {
+    "exact_bf16_pixel_blend": "exact_stock_pixel_blend",
+}
 
 
 def tile_positions(length: int, tile: int, stride: int) -> list[int]:
@@ -89,14 +90,29 @@ def boundary_aware_window(
     return wy[:, None] * wx[None, :]
 
 
+def _edge_flags(positions: list[int], idx: int, tile_len: int) -> tuple[bool, bool]:
+    """Treat non-overlapping tile edges as flat boundaries so overlap=0 never creates zero-weight seams."""
+    is_start_flat = (idx == 0) or (positions[idx] >= positions[idx - 1] + tile_len)
+    is_end_flat = (idx == len(positions) - 1) or (positions[idx] + tile_len <= positions[idx + 1])
+    return is_start_flat, is_end_flat
+
+
 def resolve_timestep(
     upscale_factor: int,
     creativity: int,
-    one_step_t_override: float,
+    one_step_t_override: float | str,
     baked_timesteps: tuple[float, ...],
 ) -> float:
-    if one_step_t_override > 0.0:
-        timestep = float(one_step_t_override)
+    override_val = 0.0
+    if isinstance(one_step_t_override, str):
+        cleaned = one_step_t_override.strip().lower()
+        if cleaned and cleaned not in ("auto", "0", "0.0"):
+            override_val = float(cleaned)
+    elif one_step_t_override is not None:
+        override_val = float(one_step_t_override)
+
+    if override_val > 0.0:
+        timestep = override_val
     else:
         values = CREATIVITY_TIMESTEPS.get(upscale_factor)
         if values is not None and 0 <= creativity < len(values):
@@ -110,10 +126,71 @@ def resolve_timestep(
     return timestep
 
 
+def _validate_model_and_vae(model_patcher, vae) -> KandinskyImageSR2Transformer:
+    model = getattr(model_patcher, "model", None)
+    dit = getattr(model, "diffusion_model", None)
+    if not isinstance(dit, KandinskyImageSR2Transformer):
+        got = type(dit).__name__ if dit is not None else type(model_patcher).__name__
+        raise TypeError(
+            f"KandinskyImageSR2Upscale requires a model loaded by KandinskyImageSR2Loader, got {got}."
+        )
+
+    # Validate real ComfyUI VAEs (mock/synthetic test VAEs without latent_channels pass through).
+    latent_channels = getattr(vae, "latent_channels", None)
+    if latent_channels is not None and int(latent_channels) != dit.in_visual_dim:
+        raise ValueError(
+            f"Kandinsky-ImageSR-2.0 requires the 16-channel FLUX.1 VAE (ae.safetensors), "
+            f"got VAE with latent_channels={latent_channels}."
+        )
+    downscale = getattr(vae, "downscale_ratio", None)
+    if downscale is not None and downscale != 8:
+        raise ValueError(
+            f"Kandinsky-ImageSR-2.0 requires an 8x FLUX.1 VAE (ae.safetensors), "
+            f"got downscale_ratio={downscale}."
+        )
+    upscale = getattr(vae, "upscale_ratio", None)
+    if upscale is not None and upscale != 8:
+        raise ValueError(
+            f"Kandinsky-ImageSR-2.0 requires an 8x FLUX.1 VAE (ae.safetensors), "
+            f"got upscale_ratio={upscale}."
+        )
+
+    fsm = getattr(vae, "first_stage_model", None)
+    if fsm is not None:
+        if getattr(fsm, "bn", None) is not None:
+            raise ValueError(
+                "FLUX.2 batch-normalized VAEs are incompatible with Kandinsky-ImageSR-2.0; "
+                "use the FLUX.1 VAE (ae.safetensors)."
+            )
+        pqc = getattr(fsm, "post_quant_conv", None)
+        if pqc is not None and any(True for _ in pqc.parameters()):
+            raise ValueError(
+                "Detected a VAE with a learned post_quant_conv (e.g. SD3 AutoencoderKL). "
+                "Kandinsky-ImageSR-2.0 requires the standard FLUX.1 VAE (ae.safetensors)."
+            )
+    return dit
+
+
+def _cuda_ctx(device):
+    if isinstance(device, torch.device) and device.type == "cuda":
+        ctx_fn = getattr(comfy.model_management, "cuda_device_context", None)
+        if callable(ctx_fn):
+            return ctx_fn(device)
+    return nullcontext()
+
+
+def _has_kitchen_vae_ops() -> bool:
+    ck = getattr(comfy.quant_ops, "ck", None) if getattr(comfy.quant_ops, "_CK_AVAILABLE", False) else None
+    return (
+        ck is not None
+        and hasattr(ck, "group_norm_silu_pad3d")
+        and hasattr(ck, "group_norm_stats3d")
+        and hasattr(ck, "fp16_conv3d")
+    )
+
+
 def _is_accelerated_flux_vae(vae) -> bool:
-    """True when ``vae`` is a standard ComfyUI AutoencoderKL/AutoencodingEngine on CUDA with kitchen ops."""
-    if not comfy.quant_ops._CK_AVAILABLE:
-        return False
+    """True when ``vae`` is a ComfyUI FLUX.1 AutoencodingEngine on CUDA supporting comfy_cast_weights."""
     fsm = getattr(vae, "first_stage_model", None)
     patcher = getattr(vae, "patcher", None)
     device = getattr(vae, "device", None)
@@ -123,17 +200,53 @@ def _is_accelerated_flux_vae(vae) -> bool:
         return False
     dec = getattr(fsm, "decoder", None)
     enc = getattr(fsm, "encoder", None)
+    if dec is None or enc is None or not hasattr(fsm, "encode") or not hasattr(fsm, "decode"):
+        return False
+    dec_conv_in = getattr(dec, "conv_in", None)
+    enc_conv_in = getattr(enc, "conv_in", None)
     return (
-        dec is not None
-        and enc is not None
-        and hasattr(dec, "fused_norm")
-        and hasattr(fsm, "encode")
-        and hasattr(fsm, "decode")
+        hasattr(dec, "fused_norm")
+        and hasattr(dec_conv_in, "comfy_cast_weights")
+        and hasattr(enc_conv_in, "comfy_cast_weights")
     )
 
 
+def _shallow_module_view(
+    module: nn.Module,
+    *,
+    fused_norm: bool | None = None,
+    cast_weights: bool = True,
+    memo: dict[int, nn.Module] | None = None,
+) -> nn.Module:
+    """Create a shallow module view that shares parameter storage and never mutates the original VAE."""
+    if memo is None:
+        memo = {}
+    mod_id = id(module)
+    if mod_id in memo:
+        return memo[mod_id]
+
+    view = copy.copy(module)
+    memo[mod_id] = view
+    view._modules = {
+        name: (
+            _shallow_module_view(child, fused_norm=fused_norm, cast_weights=cast_weights, memo=memo)
+            if child is not None
+            else None
+        )
+        for name, child in module._modules.items()
+    }
+    if cast_weights and hasattr(view, "comfy_cast_weights"):
+        view.comfy_cast_weights = True
+    if fused_norm is not None and hasattr(view, "fused_norm"):
+        if fused_norm and hasattr(view, "with_conv") and not getattr(view, "with_conv"):
+            view.fused_norm = False
+        else:
+            view.fused_norm = fused_norm
+    return view
+
+
 def _ensure_vae_resident(vae, headroom_bytes: int = 1536 << 20) -> None:
-    """Ensure the ~160 MB VAE is fully resident on GPU with headroom, evicting larger models if needed."""
+    """Ensure the FLUX.1 VAE is fully resident on GPU with headroom, evicting larger models if needed."""
     device = vae.device
     free_mem = comfy.model_management.get_free_memory(device)
     needed = headroom_bytes + int(vae.patcher.model_size())
@@ -143,331 +256,497 @@ def _ensure_vae_resident(vae, headroom_bytes: int = 1536 << 20) -> None:
     comfy.model_management.load_models_gpu([vae.patcher], force_full_load=True)
 
 
+def _resolve_vae_safe_dtype(vae) -> torch.dtype:
+    dt = getattr(vae, "vae_dtype", torch.bfloat16)
+    if dt in (torch.bfloat16, torch.float16, torch.float32):
+        return dt
+    return torch.bfloat16
+
+
+def _resolve_bf16_or_fp32(device: torch.device) -> torch.dtype:
+    if comfy.model_management.should_use_bf16(device=device):
+        return torch.bfloat16
+    return torch.float32
+
+
 @contextmanager
-def _kitchen_decoder_context(vae, use_fp16_conv: bool):
-    """Temporarily enable comfy-kitchen fused_norm (+ optional fp16_conv3d) on decoder; always restores state."""
+def _decoder_view_context(vae, *, use_fused_norm: bool, use_fp16_conv: bool):
+    """Yield ``(decode_view, target_dtype)`` without modifying any parameter or attribute on ``vae``."""
     fsm = vae.first_stage_model
-    dec = fsm.decoder
-    device = vae.device
+    effective_fused = bool(use_fused_norm and _has_kitchen_vae_ops())
+    if use_fp16_conv and effective_fused:
+        target_dtype = torch.float16
+    elif effective_fused:
+        target_dtype = getattr(vae, "vae_dtype", torch.bfloat16)
+        if target_dtype not in (torch.bfloat16, torch.float16):
+            target_dtype = _resolve_bf16_or_fp32(vae.device)
+            if target_dtype == torch.float32:
+                effective_fused = False
+    else:
+        target_dtype = _resolve_vae_safe_dtype(vae)
 
-    saved_fused: list[tuple[torch.nn.Module, bool]] = []
-    for mod in dec.modules():
-        if hasattr(mod, "fused_norm"):
-            saved_fused.append((mod, bool(mod.fused_norm)))
-            mod.fused_norm = True
-
-    orig_dtype = next(dec.parameters()).dtype
+    # Build shallow view of the whole first_stage_model so decoder and post_quant_conv both cast per-call.
+    memo: dict[int, nn.Module] = {}
+    view = copy.copy(fsm)
+    view._modules = dict(fsm._modules)
+    view._modules["decoder"] = _shallow_module_view(
+        fsm.decoder, fused_norm=effective_fused, cast_weights=True, memo=memo
+    )
     pqc = getattr(fsm, "post_quant_conv", None)
-    pqc_orig_dtype = next(pqc.parameters()).dtype if (pqc is not None and any(True for _ in pqc.parameters())) else None
+    if pqc is not None:
+        view._modules["post_quant_conv"] = _shallow_module_view(
+            pqc, fused_norm=None, cast_weights=True, memo=memo
+        )
+
     orig_fp16_acc = getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", False)
-
-    target_dtype = torch.float16 if use_fp16_conv else getattr(vae, "vae_dtype", torch.bfloat16)
-    if target_dtype not in (torch.float16, torch.bfloat16):
-        target_dtype = torch.bfloat16
-
     try:
-        dec.to(device=device, dtype=target_dtype)
-        if pqc is not None and pqc_orig_dtype is not None:
-            pqc.to(device=device, dtype=target_dtype)
-        if use_fp16_conv and hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
+        if use_fp16_conv and effective_fused and hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
             torch.backends.cuda.matmul.allow_fp16_accumulation = True
-        yield target_dtype
+        yield view, target_dtype
     finally:
         if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
             torch.backends.cuda.matmul.allow_fp16_accumulation = orig_fp16_acc
-        for mod, prev in saved_fused:
-            mod.fused_norm = prev
-        if next(dec.parameters()).dtype != orig_dtype:
-            dec.to(device=device, dtype=orig_dtype)
-        if pqc is not None and pqc_orig_dtype is not None and next(pqc.parameters()).dtype != pqc_orig_dtype:
-            pqc.to(device=device, dtype=pqc_orig_dtype)
 
 
-def _decode_latent_patch_fast(vae, latent_nchw: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
-    """Decode one raw unscaled latent ``[1, 16, h, w]`` -> BHWC float32 [0, 1] on CPU with NaN fallback."""
-    fsm = vae.first_stage_model
-    device = vae.device
+def _decode_latent_patch_view(
+    decode_view: nn.Module,
+    device: torch.device,
+    latent_nchw: torch.Tensor,
+    target_dtype: torch.dtype,
+    fallback_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Decode one raw unscaled latent ``[1, 16, h, w]`` -> BHWC float32 [0, 1] on ``device`` or CPU."""
     z_in = latent_nchw.to(device=device, dtype=target_dtype)
-    out = fsm.decode(z_in)
+    out = decode_view.decode(z_in)
     if target_dtype == torch.float16 and not bool(torch.isfinite(out).all()):
-        # Automatic safety retry in BF16 fused_norm if an extreme latent ever overflows FP16.
+        # Safe retry in BF16/FP32 via per-call cast_weights; original VAE parameters are never touched.
         del out, z_in
-        torch.cuda.empty_cache()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         prev_acc = getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", False)
         try:
             if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
                 torch.backends.cuda.matmul.allow_fp16_accumulation = False
-            fsm.decoder.to(device=device, dtype=torch.bfloat16)
-            out = fsm.decode(latent_nchw.to(device=device, dtype=torch.bfloat16))
+            out = decode_view.decode(latent_nchw.to(device=device, dtype=fallback_dtype))
         finally:
-            fsm.decoder.to(device=device, dtype=target_dtype)
             if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
                 torch.backends.cuda.matmul.allow_fp16_accumulation = prev_acc
-    rgb = out.float().clamp_(-1.0, 1.0).add_(1.0).mul_(0.5).movedim(1, -1).cpu().contiguous()
+    rgb = out.float().clamp_(-1.0, 1.0).add_(1.0).mul_(0.5).movedim(1, -1).contiguous()
     del out
     return rgb
 
 
-def _encode_tiles(
+def _select_decode_tile_lat(device: torch.device, h_lat: int, w_lat: int) -> tuple[int, int]:
+    """Choose single-pass latent decode tile size dynamically from free VRAM."""
+    if device.type != "cuda":
+        return min(96, h_lat), min(96, w_lat)
+    free_bytes = comfy.model_management.get_free_memory(device)
+    if free_bytes >= (12 << 30):
+        base = 256
+    elif free_bytes >= (7 << 30):
+        base = 192
+    elif free_bytes >= (3584 << 20):
+        base = 128
+    else:
+        base = 96
+    return min(base, h_lat), min(base, w_lat)
+
+
+def _choose_blend_device(device: torch.device, num_elements: int) -> torch.device:
+    """Blend on GPU when accumulator+weights fit comfortably in free VRAM; otherwise use CPU."""
+    if device.type != "cuda":
+        return torch.device("cpu")
+    # FP32 accumulator + weights (~4 bytes/elem with 1.33x overhead for weight channel).
+    needed_bytes = int(num_elements * 4 * 1.4)
+    free_bytes = comfy.model_management.get_free_memory(device)
+    if needed_bytes <= (1 << 30) and needed_bytes <= int(free_bytes * 0.2):
+        return device
+    return torch.device("cpu")
+
+
+def _get_cached_window(
+    cache: dict[tuple[int, int, bool, bool, bool, bool], torch.Tensor],
+    height: int,
+    width: int,
+    *,
+    top: bool,
+    bottom: bool,
+    left: bool,
+    right: bool,
+    device: torch.device,
+    spatial_rank: str,
+) -> torch.Tensor:
+    key = (height, width, top, bottom, left, right)
+    win = cache.get(key)
+    if win is None:
+        raw = boundary_aware_window(
+            height, width, top=top, bottom=bottom, left=left, right=right, device=device
+        )
+        win = raw[None, None] if spatial_rank == "nchw" else raw[None, :, :, None]
+        cache[key] = win
+    return win
+
+
+def _encode_batch_tiles(
     vae,
-    padded_nchw: torch.Tensor,
-    tops: list[int],
-    lefts: list[int],
-    cells: list[tuple[int, int]],
-    lq_tile: int,
+    plans: list[dict],
     tile_size: int,
     pbar,
-) -> list[torch.Tensor]:
-    """Stage 1: Encode all bicubic 1024x1024 tiles with resident exact BF16 VAE when available."""
-    lq_latents_cpu: list[torch.Tensor] = []
+) -> list[list[torch.Tensor]]:
+    """Stage 1: Encode all tiles for all images in the batch with resident non-mutating VAE view."""
     accelerated = _is_accelerated_flux_vae(vae)
+    enc_view = None
+    enc_dtype = torch.bfloat16
     if accelerated:
-        _ensure_vae_resident(vae, headroom_bytes=1600 << 20)
-        enc_dtype = getattr(vae, "vae_dtype", torch.bfloat16)
-        if enc_dtype not in (torch.bfloat16, torch.float16, torch.float32):
-            enc_dtype = torch.bfloat16
-        vae.first_stage_model.encoder.to(device=vae.device, dtype=enc_dtype)
+        with _cuda_ctx(vae.device):
+            _ensure_vae_resident(vae, headroom_bytes=1600 << 20)
+            enc_dtype = _resolve_vae_safe_dtype(vae)
+            fsm = vae.first_stage_model
+            enc_view = copy.copy(fsm)
+            enc_view._modules = dict(fsm._modules)
+            # Keep fused_norm=False on encoder to avoid strip_down edge drift.
+            enc_view._modules["encoder"] = _shallow_module_view(
+                fsm.encoder, fused_norm=False, cast_weights=True
+            )
+            qc = getattr(fsm, "quant_conv", None)
+            if qc is not None:
+                enc_view._modules["quant_conv"] = _shallow_module_view(
+                    qc, fused_norm=None, cast_weights=True
+                )
 
-    for row, col in cells:
-        comfy.model_management.throw_exception_if_processing_interrupted()
-        top, left = tops[row], lefts[col]
-        lq_crop = padded_nchw[:, :, top : top + lq_tile, left : left + lq_tile]
-        tile_hr = F.interpolate(
-            lq_crop, size=(tile_size, tile_size), mode="bicubic", align_corners=False
-        ).clamp(0.0, 1.0)
-        if accelerated:
-            x_in = (tile_hr * 2.0 - 1.0).to(device=vae.device, dtype=enc_dtype)
-            raw_latent = vae.first_stage_model.encode(x_in)
-            scaled_latent = raw_latent.float().mul_(VAE_SCALING_FACTOR).cpu()
-            del x_in, raw_latent
-        else:
-            raw_latent = vae.encode(tile_hr.permute(0, 2, 3, 1).contiguous())
-            scaled_latent = raw_latent.float() * VAE_SCALING_FACTOR
-            scaled_latent = scaled_latent.cpu()
-        lq_latents_cpu.append(scaled_latent)
-        pbar.update(1)
-    return lq_latents_cpu
+    all_latents: list[list[torch.Tensor]] = []
+    ctx = _cuda_ctx(vae.device) if accelerated else nullcontext()
+    with ctx:
+        for plan in plans:
+            padded_nchw = plan["padded_nchw"]
+            tops = plan["tops"]
+            lefts = plan["lefts"]
+            cells = plan["cells"]
+            lq_tile = plan["lq_tile"]
+            img_latents: list[torch.Tensor] = []
+
+            for row, col in cells:
+                comfy.model_management.throw_exception_if_processing_interrupted()
+                top, left = tops[row], lefts[col]
+                lq_crop = padded_nchw[:, :, top : top + lq_tile, left : left + lq_tile]
+                tile_hr = F.interpolate(
+                    lq_crop, size=(tile_size, tile_size), mode="bicubic", align_corners=False
+                ).clamp(0.0, 1.0)
+                if accelerated and enc_view is not None:
+                    x_in = (tile_hr * 2.0 - 1.0).to(device=vae.device, dtype=enc_dtype)
+                    raw_latent = enc_view.encode(x_in)
+                    scaled_latent = raw_latent.float().mul_(VAE_SCALING_FACTOR).cpu()
+                    del x_in, raw_latent
+                else:
+                    raw_latent = vae.encode(tile_hr.permute(0, 2, 3, 1).contiguous())
+                    scaled_latent = (raw_latent.float() * VAE_SCALING_FACTOR).cpu()
+                img_latents.append(scaled_latent)
+                pbar.update(1)
+            all_latents.append(img_latents)
+    return all_latents
+
+
+def _run_dit_stage_batch(
+    model_patcher,
+    dit: KandinskyImageSR2Transformer,
+    all_lq_latents: list[list[torch.Tensor]],
+    timestep: float,
+    tile_batch_size: int,
+    pbar,
+) -> list[list[torch.Tensor]]:
+    """Stage 2: Load DiT once for the entire batch and process all tiles back-to-back."""
+    load_device = model_patcher.load_device
+    compute_dtype = model_patcher.model.get_dtype_inference()
+    if compute_dtype is None:
+        compute_dtype = _resolve_bf16_or_fp32(load_device)
+
+    lat_tile = int(dit.baked_latent_size)
+    memory_required = model_patcher.model.memory_required(
+        [tile_batch_size, dit.in_visual_dim, lat_tile, lat_tile]
+    )
+
+    flat_latents: list[torch.Tensor] = []
+    image_counts: list[int] = []
+    for img_latents in all_lq_latents:
+        image_counts.append(len(img_latents))
+        flat_latents.extend(img_latents)
+
+    flat_corrected: list[torch.Tensor] = []
+    with _cuda_ctx(load_device):
+        comfy.model_management.load_models_gpu([model_patcher], memory_required=memory_required)
+
+        pt, ph, pw = dit.patch_size
+        freqs_cis = build_rope_3d(
+            1 // pt,
+            lat_tile // ph,
+            lat_tile // pw,
+            axes_dims=dit.axes_dims,
+            scale_factor=dit.scale_factor,
+            device=load_device,
+        )
+        timestep_index = dit.resolve_timestep_index(timestep)
+        transformer_options = dict(model_patcher.model_options.get("transformer_options", {}))
+
+        active_dtype = compute_dtype
+        for start in range(0, len(flat_latents), tile_batch_size):
+            comfy.model_management.throw_exception_if_processing_interrupted()
+            batch_slice = flat_latents[start : start + tile_batch_size]
+            lq_batch = torch.cat(batch_slice, dim=0)
+            cur_bsz = lq_batch.shape[0]
+            t_idx = torch.full((cur_bsz,), timestep_index, device=load_device, dtype=torch.long)
+
+            x_in = lq_batch.to(device=load_device, dtype=active_dtype)
+            pred = dit(x_in, t_idx, freqs_cis=freqs_cis, transformer_options=transformer_options)
+
+            if active_dtype == torch.float16 and not bool(torch.isfinite(pred).all()):
+                # Guard against FP16 overflow in 50-block BF16-trained DiT; retry in BF16/FP32.
+                fallback_dt = _resolve_bf16_or_fp32(load_device)
+                logging.warning(
+                    "KandinskyImageSR2: non-finite DiT output in float16; retrying batch in %s",
+                    fallback_dt,
+                )
+                del pred, x_in
+                if load_device.type == "cuda":
+                    torch.cuda.empty_cache()
+                active_dtype = fallback_dt
+                x_in = lq_batch.to(device=load_device, dtype=active_dtype)
+                pred = dit(x_in, t_idx, freqs_cis=freqs_cis, transformer_options=transformer_options)
+
+            corrected = lq_batch - timestep * pred.float().cpu()
+            for k in range(cur_bsz):
+                flat_corrected.append(corrected[k : k + 1].contiguous())
+            del x_in, pred, corrected
+            pbar.update(cur_bsz)
+
+        del freqs_cis
+
+    grouped: list[list[torch.Tensor]] = []
+    offset = 0
+    for count in image_counts:
+        grouped.append(flat_corrected[offset : offset + count])
+        offset += count
+    return grouped
 
 
 def _decode_stitched_latent_single_pass(
     vae,
     stitched_latent: torch.Tensor,
-    use_fp16_conv: bool,
+    decode_view: nn.Module | None,
+    target_dtype: torch.dtype,
+    fallback_dtype: torch.dtype,
     pbar,
     pbar_budget: int,
 ) -> torch.Tensor:
-    """Decode one stitched raw latent ``[1, 16, H_lat, W_lat]`` in a single non-OOM pass."""
+    """Decode one stitched raw latent ``[1, 16, H_lat, W_lat]`` in a VRAM-adaptive single pass."""
     _, _, h_lat, w_lat = stitched_latent.shape
     out_h, out_w = h_lat * 8, w_lat * 8
-    accelerated = _is_accelerated_flux_vae(vae)
+    device = getattr(vae, "device", torch.device("cpu"))
 
-    # Single-tile case (<= 128x128 latent = <= 1024x1024 px): decode in one shot (~727 ms, 888 MB peak)!
-    if h_lat <= 128 and w_lat <= 128:
-        if accelerated:
-            _ensure_vae_resident(vae, headroom_bytes=1200 << 20)
-            with _kitchen_decoder_context(vae, use_fp16_conv=use_fp16_conv) as target_dtype:
-                rgb = _decode_latent_patch_fast(vae, stitched_latent, target_dtype)
+    tile_h, tile_w = _select_decode_tile_lat(device, h_lat, w_lat)
+    if h_lat <= tile_h and w_lat <= tile_w:
+        if decode_view is not None:
+            rgb = _decode_latent_patch_view(
+                decode_view, device, stitched_latent, target_dtype, fallback_dtype
+            ).cpu()
         else:
-            rgb = vae.decode(stitched_latent).float().cpu().clamp(0.0, 1.0)
+            rgb = vae.decode(stitched_latent.cpu()).float().cpu().clamp(0.0, 1.0)
         if pbar_budget > 0:
             pbar.update(pbar_budget)
         return rgb
 
-    # Multi-tile stitched canvas: single-pass Hanning decode with 96x96 latent tiles (~645 MB peak)!
-    tile_h = min(_FAST_DECODE_TILE_LAT, h_lat)
-    tile_w = min(_FAST_DECODE_TILE_LAT, w_lat)
-    ov_h = min(_FAST_DECODE_OVERLAP_LAT, tile_h // 4)
-    ov_w = min(_FAST_DECODE_OVERLAP_LAT, tile_w // 4)
+    ov_h = min(16 if tile_h >= 128 else 12, tile_h // 4)
+    ov_w = min(16 if tile_w >= 128 else 12, tile_w // 4)
     ys = tile_positions(h_lat, tile_h, max(1, tile_h - ov_h))
     xs = tile_positions(w_lat, tile_w, max(1, tile_w - ov_w))
 
-    accumulator = torch.zeros((1, out_h, out_w, 3), dtype=torch.float32, device="cpu")
-    weights = torch.zeros((1, out_h, out_w, 1), dtype=torch.float32, device="cpu")
+    blend_dev = _choose_blend_device(device if decode_view is not None else torch.device("cpu"), out_h * out_w * 3)
+    accumulator = torch.zeros((1, out_h, out_w, 3), dtype=torch.float32, device=blend_dev)
+    weights = torch.zeros((1, out_h, out_w, 1), dtype=torch.float32, device=blend_dev)
+    win_cache: dict[tuple[int, int, bool, bool, bool, bool], torch.Tensor] = {}
+
     total_sub = len(ys) * len(xs)
     pbar_done = 0
 
-    def _run_tiles(decode_patch_fn):
-        nonlocal pbar_done
-        for idx, (ri, ci) in enumerate(
-            (r, c) for r in range(len(ys)) for c in range(len(xs))
-        ):
-            comfy.model_management.throw_exception_if_processing_interrupted()
-            ty, tx = ys[ri], xs[ci]
-            sub = stitched_latent[:, :, ty : ty + tile_h, tx : tx + tile_w]
-            decoded_bhwc = decode_patch_fn(sub)
-            win = boundary_aware_window(
-                tile_h * 8,
-                tile_w * 8,
-                top=ri == 0,
-                bottom=ri == len(ys) - 1,
-                left=ci == 0,
-                right=ci == len(xs) - 1,
-                device="cpu",
-            )[None, :, :, None]
-            py, px = ty * 8, tx * 8
-            accumulator[:, py : py + tile_h * 8, px : px + tile_w * 8, :] += decoded_bhwc[..., :3] * win
-            weights[:, py : py + tile_h * 8, px : px + tile_w * 8, :] += win
-            target_done = round((idx + 1) * pbar_budget / total_sub)
-            if target_done > pbar_done:
-                pbar.update(target_done - pbar_done)
-                pbar_done = target_done
-
-    if accelerated:
-        _ensure_vae_resident(vae, headroom_bytes=1024 << 20)
-        with _kitchen_decoder_context(vae, use_fp16_conv=use_fp16_conv) as target_dtype:
-            _run_tiles(lambda sub: _decode_latent_patch_fast(vae, sub, target_dtype))
-    else:
-        _run_tiles(lambda sub: vae.decode(sub).float().cpu().clamp(0.0, 1.0))
-
-    return (accumulator / weights.clamp_min(1e-6)).clamp_(0.0, 1.0)
-
-
-def _upscale_single_image(
-    model_patcher,
-    vae,
-    image_bhwc: torch.Tensor,
-    upscale_factor: int,
-    timestep: float,
-    overlap: float,
-    tile_batch_size: int,
-    vae_decode_mode: str = "fast_latent_blend",
-) -> torch.Tensor:
-    """Upscale one ComfyUI IMAGE tensor ``[1, H, W, 3]`` in [0, 1] using 3-stage tiling."""
-    dit = model_patcher.model.diffusion_model
-    lat_tile = int(dit.baked_latent_size)
-    tile_size = lat_tile * 8  # 1024 for baked_latent_size=128
-    lq_tile = tile_size // upscale_factor
-
-    # Align LQ tile coordinates so (pos * upscale_factor) % 8 == 0 for exact integer latent placement.
-    latent_align = max(1, 8 // upscale_factor) if vae_decode_mode == "fast_latent_blend" else 1
-    raw_stride = max(1, int(lq_tile * (1.0 - overlap)))
-    stride = max(latent_align, (raw_stride // latent_align) * latent_align)
-
-    # ComfyUI IMAGE is BHWC [0, 1]; convert to NCHW float32 on CPU for bicubic tiling.
-    nchw = image_bhwc[..., :3].permute(0, 3, 1, 2).contiguous().float().cpu()
-    padded, orig_h, orig_w = pad_to_min_tile(nchw, lq_tile, align=latent_align)
-    tops = tile_positions(padded.shape[-2], lq_tile, stride)
-    lefts = tile_positions(padded.shape[-1], lq_tile, stride)
-    cells = [(row, col) for row in range(len(tops)) for col in range(len(lefts))]
-    num_tiles = len(cells)
-
-    pbar = comfy.utils.ProgressBar(num_tiles * 3)
-
-    # ---- Stage 1: Encode all tiles with FLUX.1 VAE loaded ONCE ----
-    lq_latents_cpu = _encode_tiles(vae, padded, tops, lefts, cells, lq_tile, tile_size, pbar)
-
-    # ---- Stage 2: Load DiT ONCE and run all tiles back-to-back ----
-    load_device = model_patcher.load_device
-    compute_dtype = model_patcher.model.get_dtype_inference()
-    if compute_dtype is None:
-        compute_dtype = torch.bfloat16
-
-    memory_required = model_patcher.model.memory_required(
-        [tile_batch_size, dit.in_visual_dim, lat_tile, lat_tile]
-    )
-    comfy.model_management.load_models_gpu([model_patcher], memory_required=memory_required)
-
-    # Compute invocation-scoped 3D RoPE once for all tiles (never persisted on model).
-    pt, ph, pw = dit.patch_size
-    freqs_cis = build_rope_3d(
-        1 // pt,
-        lat_tile // ph,
-        lat_tile // pw,
-        axes_dims=dit.axes_dims,
-        scale_factor=dit.scale_factor,
-        device=load_device,
-    )
-    timestep_index = dit.resolve_timestep_index(timestep)
-    transformer_options = dict(model_patcher.model_options.get("transformer_options", {}))
-
-    corrected_latents_cpu: list[torch.Tensor] = []
-    for start in range(0, num_tiles, tile_batch_size):
+    for idx, (ri, ci) in enumerate((r, c) for r in range(len(ys)) for c in range(len(xs))):
         comfy.model_management.throw_exception_if_processing_interrupted()
-        batch_slice = lq_latents_cpu[start : start + tile_batch_size]
-        lq_batch = torch.cat(batch_slice, dim=0)
-        cur_bsz = lq_batch.shape[0]
-        t_idx = torch.full((cur_bsz,), timestep_index, device=load_device, dtype=torch.long)
-
-        x_in = lq_batch.to(device=load_device, dtype=compute_dtype)
-        pred = dit(x_in, t_idx, freqs_cis=freqs_cis, transformer_options=transformer_options)
-        corrected = lq_batch - timestep * pred.float().cpu()
-        for k in range(cur_bsz):
-            corrected_latents_cpu.append(corrected[k : k + 1].contiguous())
-        del x_in, pred, corrected
-        pbar.update(cur_bsz)
-
-    del freqs_cis, lq_latents_cpu
-
-    # ---- Stage 3: Decode corrected tiles with FLUX.1 VAE resident ONCE ----
-    out_h = padded.shape[-2] * upscale_factor
-    out_w = padded.shape[-1] * upscale_factor
-
-    if vae_decode_mode == "fast_latent_blend":
-        lat_h = out_h // 8
-        lat_w = out_w // 8
-        lat_acc = torch.zeros((1, dit.out_visual_dim, lat_h, lat_w), dtype=torch.float32, device="cpu")
-        lat_wgt = torch.zeros((1, 1, lat_h, lat_w), dtype=torch.float32, device="cpu")
-        for (row, col), corr_latent in zip(cells, corrected_latents_cpu):
-            top_lat = (tops[row] * upscale_factor) // 8
-            left_lat = (lefts[col] * upscale_factor) // 8
-            win_lat = boundary_aware_window(
-                lat_tile,
-                lat_tile,
-                top=row == 0,
-                bottom=row == len(tops) - 1,
-                left=col == 0,
-                right=col == len(lefts) - 1,
-                device="cpu",
-            )[None, None]
-            lat_acc[:, :, top_lat : top_lat + lat_tile, left_lat : left_lat + lat_tile] += (
-                (corr_latent / VAE_SCALING_FACTOR) * win_lat
+        ty, tx = ys[ri], xs[ci]
+        sub = stitched_latent[:, :, ty : ty + tile_h, tx : tx + tile_w]
+        if decode_view is not None:
+            decoded_bhwc = _decode_latent_patch_view(
+                decode_view, device, sub, target_dtype, fallback_dtype
             )
-            lat_wgt[:, :, top_lat : top_lat + lat_tile, left_lat : left_lat + lat_tile] += win_lat
-        stitched_raw = lat_acc / lat_wgt.clamp_min(1e-6)
-        del lat_acc, lat_wgt, corrected_latents_cpu
-        decoded_full = _decode_stitched_latent_single_pass(
-            vae, stitched_raw, use_fp16_conv=True, pbar=pbar, pbar_budget=num_tiles
+            if decoded_bhwc.device != blend_dev:
+                decoded_bhwc = decoded_bhwc.to(device=blend_dev)
+        else:
+            decoded_bhwc = vae.decode(sub.cpu()).float().to(device=blend_dev).clamp_(0.0, 1.0)
+
+        top_flat, bottom_flat = _edge_flags(ys, ri, tile_h)
+        left_flat, right_flat = _edge_flags(xs, ci, tile_w)
+        win = _get_cached_window(
+            win_cache,
+            tile_h * 8,
+            tile_w * 8,
+            top=top_flat,
+            bottom=bottom_flat,
+            left=left_flat,
+            right=right_flat,
+            device=blend_dev,
+            spatial_rank="bhwc",
         )
-        return decoded_full[:, : orig_h * upscale_factor, : orig_w * upscale_factor, :].clamp(0.0, 1.0).contiguous()
+        py, px = ty * 8, tx * 8
+        accumulator[:, py : py + tile_h * 8, px : px + tile_w * 8, :] += decoded_bhwc[..., :3] * win
+        weights[:, py : py + tile_h * 8, px : px + tile_w * 8, :] += win
+        target_done = round((idx + 1) * pbar_budget / total_sub)
+        if target_done > pbar_done:
+            pbar.update(target_done - pbar_done)
+            pbar_done = target_done
 
-    # Exact per-tile pixel-space Hanning blend (fast_pixel_blend uses fp16_conv3d; exact_bf16_pixel_blend uses BF16)
-    use_fp16_conv = vae_decode_mode == "fast_pixel_blend"
-    accumulator = torch.zeros((1, out_h, out_w, 3), dtype=torch.float32, device="cpu")
-    weights = torch.zeros((1, out_h, out_w, 1), dtype=torch.float32, device="cpu")
+    out = (accumulator / weights.clamp_min(1e-6)).clamp_(0.0, 1.0).cpu()
+    del accumulator, weights, win_cache
+    return out
+
+
+def _decode_batch_tiles(
+    vae,
+    dit: KandinskyImageSR2Transformer,
+    plans: list[dict],
+    all_corrected: list[list[torch.Tensor]],
+    upscale_factor: int,
+    tile_size: int,
+    vae_decode_mode: str,
+    pbar,
+) -> list[torch.Tensor]:
+    """Stage 3: Decode all images in the batch with a single resident non-mutating VAE context."""
     accelerated = _is_accelerated_flux_vae(vae)
+    use_fused_norm = vae_decode_mode in ("fast_pixel_blend", "fast_latent_blend", "bf16_fused_pixel_blend")
+    use_fp16_conv = vae_decode_mode in ("fast_pixel_blend", "fast_latent_blend")
+    lat_tile = int(dit.baked_latent_size)
 
-    def _accumulate_tiles(decode_fn):
-        for (row, col), corr_latent in zip(cells, corrected_latents_cpu):
-            comfy.model_management.throw_exception_if_processing_interrupted()
-            decoded_bhwc = decode_fn(corr_latent / VAE_SCALING_FACTOR)
-            window = boundary_aware_window(
-                tile_size,
-                tile_size,
-                top=row == 0,
-                bottom=row == len(tops) - 1,
-                left=col == 0,
-                right=col == len(lefts) - 1,
-                device="cpu",
-            )[None, :, :, None]
-            top_hr = tops[row] * upscale_factor
-            left_hr = lefts[col] * upscale_factor
-            accumulator[:, top_hr : top_hr + tile_size, left_hr : left_hr + tile_size, :] += (
-                decoded_bhwc[..., :3] * window
+    def _run_with_view(decode_view: nn.Module | None, target_dtype: torch.dtype, fallback_dtype: torch.dtype):
+        outputs: list[torch.Tensor] = []
+        device = getattr(vae, "device", torch.device("cpu"))
+        for plan, corrected_latents_cpu in zip(plans, all_corrected):
+            tops = plan["tops"]
+            lefts = plan["lefts"]
+            cells = plan["cells"]
+            lq_tile = plan["lq_tile"]
+            orig_h = plan["orig_h"]
+            orig_w = plan["orig_w"]
+            out_h = plan["padded_h"] * upscale_factor
+            out_w = plan["padded_w"] * upscale_factor
+
+            if vae_decode_mode == "fast_latent_blend":
+                lat_h = out_h // 8
+                lat_w = out_w // 8
+                lat_blend_dev = _choose_blend_device(
+                    device if decode_view is not None else torch.device("cpu"),
+                    dit.out_visual_dim * lat_h * lat_w,
+                )
+                lat_acc = torch.zeros(
+                    (1, dit.out_visual_dim, lat_h, lat_w), dtype=torch.float32, device=lat_blend_dev
+                )
+                lat_wgt = torch.zeros((1, 1, lat_h, lat_w), dtype=torch.float32, device=lat_blend_dev)
+                lat_win_cache: dict[tuple[int, int, bool, bool, bool, bool], torch.Tensor] = {}
+
+                for (row, col), corr_latent in zip(cells, corrected_latents_cpu):
+                    top_lat = (tops[row] * upscale_factor) // 8
+                    left_lat = (lefts[col] * upscale_factor) // 8
+                    top_flat, bottom_flat = _edge_flags(tops, row, lq_tile)
+                    left_flat, right_flat = _edge_flags(lefts, col, lq_tile)
+                    win_lat = _get_cached_window(
+                        lat_win_cache,
+                        lat_tile,
+                        lat_tile,
+                        top=top_flat,
+                        bottom=bottom_flat,
+                        left=left_flat,
+                        right=right_flat,
+                        device=lat_blend_dev,
+                        spatial_rank="nchw",
+                    )
+                    corr_dev = corr_latent.to(device=lat_blend_dev) / VAE_SCALING_FACTOR
+                    lat_acc[:, :, top_lat : top_lat + lat_tile, left_lat : left_lat + lat_tile] += (
+                        corr_dev * win_lat
+                    )
+                    lat_wgt[:, :, top_lat : top_lat + lat_tile, left_lat : left_lat + lat_tile] += win_lat
+
+                stitched_raw = lat_acc / lat_wgt.clamp_min(1e-6)
+                del lat_acc, lat_wgt, lat_win_cache
+                decoded_full = _decode_stitched_latent_single_pass(
+                    vae,
+                    stitched_raw,
+                    decode_view,
+                    target_dtype,
+                    fallback_dtype,
+                    pbar=pbar,
+                    pbar_budget=len(cells),
+                )
+                del stitched_raw
+                outputs.append(
+                    decoded_full[:, : orig_h * upscale_factor, : orig_w * upscale_factor, :]
+                    .clamp(0.0, 1.0)
+                    .contiguous()
+                )
+                continue
+
+            blend_dev = _choose_blend_device(
+                device if decode_view is not None else torch.device("cpu"), out_h * out_w * 3
             )
-            weights[:, top_hr : top_hr + tile_size, left_hr : left_hr + tile_size, :] += window
-            pbar.update(1)
+            accumulator = torch.zeros((1, out_h, out_w, 3), dtype=torch.float32, device=blend_dev)
+            weights = torch.zeros((1, out_h, out_w, 1), dtype=torch.float32, device=blend_dev)
+            win_cache: dict[tuple[int, int, bool, bool, bool, bool], torch.Tensor] = {}
+
+            for (row, col), corr_latent in zip(cells, corrected_latents_cpu):
+                comfy.model_management.throw_exception_if_processing_interrupted()
+                raw = corr_latent / VAE_SCALING_FACTOR
+                if decode_view is not None:
+                    decoded_bhwc = _decode_latent_patch_view(
+                        decode_view, device, raw, target_dtype, fallback_dtype
+                    )
+                    if decoded_bhwc.device != blend_dev:
+                        decoded_bhwc = decoded_bhwc.to(device=blend_dev)
+                else:
+                    decoded_bhwc = vae.decode(raw).float().to(device=blend_dev).clamp_(0.0, 1.0)
+
+                top_flat, bottom_flat = _edge_flags(tops, row, lq_tile)
+                left_flat, right_flat = _edge_flags(lefts, col, lq_tile)
+                window = _get_cached_window(
+                    win_cache,
+                    tile_size,
+                    tile_size,
+                    top=top_flat,
+                    bottom=bottom_flat,
+                    left=left_flat,
+                    right=right_flat,
+                    device=blend_dev,
+                    spatial_rank="bhwc",
+                )
+                top_hr = tops[row] * upscale_factor
+                left_hr = lefts[col] * upscale_factor
+                accumulator[:, top_hr : top_hr + tile_size, left_hr : left_hr + tile_size, :] += (
+                    decoded_bhwc[..., :3] * window
+                )
+                weights[:, top_hr : top_hr + tile_size, left_hr : left_hr + tile_size, :] += window
+                pbar.update(1)
+
+            blended = (accumulator / weights.clamp_min(1e-6))[
+                :, : orig_h * upscale_factor, : orig_w * upscale_factor, :
+            ].clamp(0.0, 1.0).cpu().contiguous()
+            del accumulator, weights, win_cache
+            outputs.append(blended)
+        return outputs
 
     if accelerated:
-        _ensure_vae_resident(vae, headroom_bytes=1200 << 20)
-        with _kitchen_decoder_context(vae, use_fp16_conv=use_fp16_conv) as target_dtype:
-            _accumulate_tiles(lambda raw: _decode_latent_patch_fast(vae, raw, target_dtype))
-    else:
-        _accumulate_tiles(lambda raw: vae.decode(raw).float().cpu().clamp(0.0, 1.0))
+        with _cuda_ctx(vae.device):
+            headroom = (1024 << 20) if vae_decode_mode == "fast_latent_blend" else (1200 << 20)
+            _ensure_vae_resident(vae, headroom_bytes=headroom)
+            fallback_dtype = _resolve_bf16_or_fp32(vae.device)
+            with _decoder_view_context(
+                vae, use_fused_norm=use_fused_norm, use_fp16_conv=use_fp16_conv
+            ) as (decode_view, target_dtype):
+                return _run_with_view(decode_view, target_dtype, fallback_dtype)
 
-    blended = (accumulator / weights.clamp_min(1e-6))[
-        :, : orig_h * upscale_factor, : orig_w * upscale_factor, :
-    ].clamp(0.0, 1.0)
-    return blended.contiguous()
+    return _run_with_view(None, torch.float32, torch.float32)
 
 
 def upscale_images(
@@ -478,31 +757,70 @@ def upscale_images(
     creativity: int = 4,
     overlap: float = 0.25,
     tile_batch_size: int = 1,
-    one_step_t_override: float = 0.0,
-    vae_decode_mode: str = "fast_latent_blend",
+    one_step_t_override: float | str = "auto",
+    vae_decode_mode: str = "fast_pixel_blend",
 ) -> torch.Tensor:
-    """Upscale a batch of ComfyUI IMAGE tensors ``[B, H, W, 3]``."""
+    """Upscale a batch of ComfyUI IMAGE tensors ``[B, H, W, 3]`` using a batch-wide 3-stage pipeline."""
+    vae_decode_mode = _VAE_DECODE_MODE_ALIASES.get(vae_decode_mode, vae_decode_mode)
     if vae_decode_mode not in VAE_DECODE_MODES:
-        raise ValueError(f"Unsupported vae_decode_mode {vae_decode_mode!r}; expected one of {VAE_DECODE_MODES}")
-    dit = model_patcher.model.diffusion_model
+        raise ValueError(
+            f"Unsupported vae_decode_mode {vae_decode_mode!r}; expected one of {VAE_DECODE_MODES}"
+        )
+
+    dit = _validate_model_and_vae(model_patcher, vae)
     timestep = resolve_timestep(
         upscale_factor=upscale_factor,
         creativity=creativity,
         one_step_t_override=one_step_t_override,
         baked_timesteps=dit.baked_timesteps,
     )
-    results = []
+
+    lat_tile = int(dit.baked_latent_size)
+    tile_size = lat_tile * 8
+    lq_tile = tile_size // upscale_factor
+    latent_align = max(1, 8 // upscale_factor) if vae_decode_mode == "fast_latent_blend" else 1
+    raw_stride = max(1, int(lq_tile * (1.0 - overlap)))
+    stride = max(latent_align, (raw_stride // latent_align) * latent_align)
+
+    plans: list[dict] = []
+    total_tiles = 0
     for idx in range(images.shape[0]):
-        results.append(
-            _upscale_single_image(
-                model_patcher=model_patcher,
-                vae=vae,
-                image_bhwc=images[idx : idx + 1],
-                upscale_factor=upscale_factor,
-                timestep=timestep,
-                overlap=overlap,
-                tile_batch_size=tile_batch_size,
-                vae_decode_mode=vae_decode_mode,
-            )
+        nchw = images[idx : idx + 1, ..., :3].permute(0, 3, 1, 2).contiguous().float().cpu()
+        padded, orig_h, orig_w = pad_to_min_tile(nchw, lq_tile, align=latent_align)
+        tops = tile_positions(padded.shape[-2], lq_tile, stride)
+        lefts = tile_positions(padded.shape[-1], lq_tile, stride)
+        cells = [(row, col) for row in range(len(tops)) for col in range(len(lefts))]
+        total_tiles += len(cells)
+        plans.append(
+            {
+                "padded_nchw": padded,
+                "padded_h": padded.shape[-2],
+                "padded_w": padded.shape[-1],
+                "orig_h": orig_h,
+                "orig_w": orig_w,
+                "tops": tops,
+                "lefts": lefts,
+                "cells": cells,
+                "lq_tile": lq_tile,
+            }
         )
+
+    pbar = comfy.utils.ProgressBar(total_tiles * 3)
+
+    # Stage 1: Encode every tile across the batch once while VAE is resident.
+    all_lq_latents = _encode_batch_tiles(vae, plans, tile_size, pbar)
+    # Release padded CPU inputs before Stage 2 to keep host RAM lean on large batches.
+    for plan in plans:
+        plan.pop("padded_nchw", None)
+
+    # Stage 2: Load DiT once and run all tiles across the batch back-to-back.
+    all_corrected = _run_dit_stage_batch(
+        model_patcher, dit, all_lq_latents, timestep, tile_batch_size, pbar
+    )
+    del all_lq_latents
+
+    # Stage 3: Decode all images with a single resident non-mutating VAE pass.
+    results = _decode_batch_tiles(
+        vae, dit, plans, all_corrected, upscale_factor, tile_size, vae_decode_mode, pbar
+    )
     return torch.cat(results, dim=0)

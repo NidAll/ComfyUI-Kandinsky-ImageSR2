@@ -16,7 +16,8 @@
       "properties": { "Node name for S&R": "KandinskyImageSR2Loader" },
       "widgets_values": [
         "kandinsky-imagesr-2.0-int8-convrot.safetensors",
-        "bfloat16",
+        "auto",
+        false,
         false
       ]
     },
@@ -32,7 +33,7 @@
         { "name": "VAE", "type": "VAE", "links": [2], "slot_index": 0 }
       ],
       "properties": { "Node name for S&R": "VAELoader" },
-      "widgets_values": ["ae-bf16.safetensors"]
+      "widgets_values": ["ae.safetensors"]
     },
     {
       "id": 3,
@@ -66,7 +67,7 @@
         { "name": "IMAGE", "type": "IMAGE", "links": [4], "slot_index": 0 }
       ],
       "properties": { "Node name for S&R": "KandinskyImageSR2Upscale" },
-      "widgets_values": ["2", 4, 0.25, 1, 0.0, "fast_latent_blend"]
+      "widgets_values": ["2", 4, 0.25, 1, "auto", "fast_pixel_blend"]
     },
     {
       "id": 5,
