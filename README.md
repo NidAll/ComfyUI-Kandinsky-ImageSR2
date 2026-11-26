@@ -16,7 +16,12 @@ This pack follows the zero-core-edit native architecture: it uses ComfyUI V3 `co
    - `ck.adaln(..., eps=1e-5)` for all 101 AdaLN projections per tile.
    - In-place `ck.rms_rope_` for fused per-head QK-RMSNorm + interleaved 3D RoPE.
    - `comfy.ops.linear_input_act` fusing gated residual `addcmul` epilogues (plus optional `fast_gelu_fusion` using `"gelu_tanh"` to avoid the `[1, 4096, 10240]` FFN HBM round-trip).
-4. **3-stage tiled runner**: Encodes all tiles once with FLUX.1 VAE → loads the DiT once to process all tiles back-to-back → decodes and Hanning-blends on CPU, eliminating per-tile VAE↔DiT VRAM ping-pong on low-VRAM GPUs.
+4. **3-stage tiled runner + `comfy-kitchen` accelerated FLUX VAE decode**:
+   - Encodes all tiles once with the 160 MB FLUX.1 VAE resident on GPU (exact BF16) → loads the DiT once to process all tiles back-to-back → frees DiT VRAM and decodes with `comfy-kitchen` fused `group_norm_silu_pad3d` + `strip_rows` + `fp16_conv3d` (avoiding ComfyUI's low-VRAM 3-pass `decode_tiled_` OOM fallback and keeping peak decode VRAM under ~900 MB).
+   - `vae_decode_mode` offers three modes:
+     - `fast_latent_blend` *(default)*: Blends overlapping tiles in latent space with boundary-aware Hanning windows and runs a single-pass non-OOM tiled decode (eliminating redundant overlap decodes, with automatic BF16 fallback if non-finite).
+     - `fast_pixel_blend`: Exact upstream per-tile pixel-space Hanning blend using the resident `comfy-kitchen` `fp16_conv3d` decoder.
+     - `exact_bf16_pixel_blend`: Exact upstream BF16 pixel-space Hanning blend using resident `fused_norm` BF16 decoding.
 
 ## Checkpoint Variants
 

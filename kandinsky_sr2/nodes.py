@@ -7,7 +7,7 @@ import folder_paths
 from comfy_api.latest import io
 
 from .integration import load_model
-from .tiling import upscale_images
+from .tiling import VAE_DECODE_MODES, upscale_images
 
 _COMPUTE_DTYPES = {
     "bfloat16": torch.bfloat16,
@@ -75,6 +75,11 @@ class KandinskyImageSR2Upscale(io.ComfyNode):
                     max=0.99,
                     step=0.0005,
                 ),
+                io.Combo.Input(
+                    "vae_decode_mode",
+                    options=list(VAE_DECODE_MODES),
+                    default="fast_latent_blend",
+                ),
             ],
             outputs=[io.Image.Output()],
         )
@@ -90,6 +95,7 @@ class KandinskyImageSR2Upscale(io.ComfyNode):
         overlap: float = 0.25,
         tile_batch_size: int = 1,
         one_step_t_override: float = 0.0,
+        vae_decode_mode: str = "fast_latent_blend",
     ):
         factor = int(upscale_factor)
         out = upscale_images(
@@ -101,5 +107,6 @@ class KandinskyImageSR2Upscale(io.ComfyNode):
             overlap=float(overlap),
             tile_batch_size=int(tile_batch_size),
             one_step_t_override=float(one_step_t_override),
+            vae_decode_mode=vae_decode_mode,
         )
         return io.NodeOutput(out)

@@ -66,7 +66,7 @@
         { "name": "IMAGE", "type": "IMAGE", "links": [4], "slot_index": 0 }
       ],
       "properties": { "Node name for S&R": "KandinskyImageSR2Upscale" },
-      "widgets_values": ["2", 4, 0.25, 1, 0.0]
+      "widgets_values": ["2", 4, 0.25, 1, 0.0, "fast_latent_blend"]
     },
     {
       "id": 5,

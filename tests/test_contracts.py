@@ -348,16 +348,20 @@ class KandinskyImageSR2Contracts(unittest.TestCase):
                     cos_fast = F.cosine_similarity(out.flatten(), out_fast.flatten(), dim=0).item()
                     self.assertGreater(cos_fast, 0.999, f"{label} fast_gelu cosine {cos_fast:.6f}")
 
-            # 4. Verify 3-stage tiled runner end-to-end with mock VAE
+            # 4. Verify 3-stage tiled runner end-to-end across all vae_decode_modes (including odd dimensions!)
             patcher = load_model(int8_path, compute_dtype=torch.bfloat16)
-            vae = _FakeVAE(latent_size=16)
-            # baked_latent_size=16 -> tile_size=128 -> for 4x upscale lq_tile=32. Use 48x40 input -> 2x2=4 tiles!
-            img_in = torch.rand(1, 48, 40, 3, dtype=torch.float32)
-            out_img = upscale_images(patcher, vae, img_in, upscale_factor=4, creativity=4, overlap=0.25, tile_batch_size=2)
-            self.assertEqual(tuple(out_img.shape), (1, 192, 160, 3))
-            self.assertEqual(vae.encode_calls, 4)
-            self.assertEqual(vae.decode_calls, 4)
-            self.assertTrue(torch.isfinite(out_img).all())
+            for mode, exp_dec in [("fast_latent_blend", 1), ("fast_pixel_blend", 4), ("exact_bf16_pixel_blend", 4)]:
+                vae = _FakeVAE(latent_size=16)
+                # baked_latent_size=16 -> tile_size=128 -> for 4x upscale lq_tile=32. Use odd 47x39 input -> 2x2=4 tiles!
+                img_in = torch.rand(1, 47, 39, 3, dtype=torch.float32)
+                out_img = upscale_images(
+                    patcher, vae, img_in, upscale_factor=4, creativity=4,
+                    overlap=0.25, tile_batch_size=2, vae_decode_mode=mode,
+                )
+                self.assertEqual(tuple(out_img.shape), (1, 188, 156, 3))
+                self.assertEqual(vae.encode_calls, 4)
+                self.assertEqual(vae.decode_calls, exp_dec)
+                self.assertTrue(torch.isfinite(out_img).all())
 
     def test_kaggle_notebook_structure_syntax_and_hygiene(self):
         nb_path = ROOT / "notebooks" / "kaggle_quantize_and_upload.ipynb"
