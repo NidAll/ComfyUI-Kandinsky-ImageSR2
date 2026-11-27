@@ -179,6 +179,7 @@ class _FakeAcceleratedEncoder(nn.Module):
         super().__init__()
         self.fused_norm = False
         self.conv_in = comfy.ops.disable_weight_init.Conv2d(3, 16, kernel_size=3, padding=1, dtype=dtype)
+        self.seen_conv_ids: list[int] = []
         with torch.no_grad():
             self.conv_in.weight.fill_(1e-7)
             self.conv_in.weight[0, 0, 1, 1] = 1.0
@@ -187,6 +188,7 @@ class _FakeAcceleratedEncoder(nn.Module):
             self.conv_in.bias.fill_(3e-8)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.seen_conv_ids.append(id(self.conv_in))
         h = self.conv_in(x)
         return F.avg_pool2d(h, kernel_size=8, stride=8)
 
@@ -201,6 +203,7 @@ class _FakeAcceleratedDecoder(nn.Module):
         self.nan_events: list[bool] = []
         self.decode_dtypes_seen: list[torch.dtype] = []
         self.fused_flags_seen: list[bool] = []
+        self.seen_conv_ids: list[int] = []
         with torch.no_grad():
             # Include subnormal-in-FP16 values (< 6e-8) so any lossy in-place FP16 cast is caught!
             self.conv_in.weight.fill_(1e-8)
@@ -212,6 +215,7 @@ class _FakeAcceleratedDecoder(nn.Module):
             self.norm_out.bias.fill_(1e-8)
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
+        self.seen_conv_ids.append(id(self.conv_in))
         self.decode_dtypes_seen.append(z.dtype)
         self.fused_flags_seen.append(bool(self.fused_norm))
         h = self.conv_in(z)
@@ -553,6 +557,11 @@ class KandinskyImageSR2Contracts(unittest.TestCase):
                     self.assertFalse(vae.first_stage_model.decoder.fused_norm)
                     self.assertFalse(vae.first_stage_model.decoder.conv_in.comfy_cast_weights)
                     self.assertFalse(vae.first_stage_model.encoder.conv_in.comfy_cast_weights)
+                    self.assertNotIn("comfy_cast_weights", vae.first_stage_model.decoder.conv_in.__dict__)
+                    self.assertNotIn("comfy_cast_weights", vae.first_stage_model.encoder.conv_in.__dict__)
+                    # Exact module identity must be preserved so aimdo VBAR _pins never duplicate HostBuffer!
+                    self.assertTrue(all(cid == id(vae.first_stage_model.encoder.conv_in) for cid in vae.first_stage_model.encoder.seen_conv_ids))
+                    self.assertTrue(all(cid == id(vae.first_stage_model.decoder.conv_in) for cid in vae.first_stage_model.decoder.seen_conv_ids))
 
                     if mode == "exact_stock_pixel_blend":
                         self.assertTrue(all(not f for f in vae.first_stage_model.decoder.fused_flags_seen))

@@ -6,7 +6,7 @@ Use native ComfyUI V3 `comfy_api.latest` nodes, `comfy.ops.mixed_precision_ops`,
 
 Preserve the upstream numerical and safety contracts:
 - FLUX.1 VAE latents are scaled by `scaling_factor = 0.3611` ONLY — do NOT apply `shift_factor = 0.1159`. Validate that the connected VAE is a 16-channel 8x FLUX.1 `AutoencodingEngine` (no `bn`, no learned `post_quant_conv`).
-- Never call `.to()` on the shared `vae.first_stage_model` parameters. Always wrap encode (`fused_norm=False`) and decode in shallow module views with `comfy_cast_weights=True`, scoped `allow_fp16_accumulation`, and non-finite retry in BF16/FP32.
+- Never call `.to()` on the shared `vae.first_stage_model` parameters and never `copy.copy()` leaf VAE modules (cloning breaks `aimdo` VBAR `_pins` identity and overflows `HostBuffer`). Always use `_scoped_vae_flags` (`try/finally` setting `comfy_cast_weights=True` and `fused_norm` on the original modules), scoped `allow_fp16_accumulation`, and non-finite retry in BF16/FP32.
 - Build 3D RoPE frequencies/trig on CPU before transferring to device so CUDA and CPU match Diffusers without 1-ULP `exp` drift. Keep `exact_mode` unfused and matching Diffusers QK-RMSNorm rounding.
 - Treat non-overlapping tile edges as flat boundaries so `overlap=0.0` produces zero-seam outputs. Run Stages 1-3 across the whole image batch under `comfy.model_management.cuda_device_context`.
 - Baked zero-text modulation tables (`modulation_table`, `xattn_bias_table`) stay in FP32; boundary projections (`visual_embeddings`, `out_layer`), QK norms, and biases remain at source precision.

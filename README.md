@@ -82,7 +82,7 @@ Encodes the input image, runs the 1-step upscaler across tiles, and decodes the 
 - **Combined Q/K/V projections:** Merging three separate attention projections into one cuts per-block quantized activation work by 3× (100 fewer GPU kernel launches per tile).
 - **Fused GPU operations:** Uses `comfy-kitchen` kernels and lightweight Triton kernels (with automatic PyTorch fallback) to merge normalization, positional embeddings, bias adds, and residual updates into fewer memory passes.
 - **Smart 3-stage tiling & memory streaming:** Instead of swapping the VAE and upscaler in and out of VRAM on every tile or image, the node encodes all tiles across the whole batch once, runs the upscaler once (prefetching upcoming blocks in the background when VRAM is tight), and decodes once.
-- **Fast, safe VAE decoding:** Keeps the 160 MB FLUX.1 VAE resident on GPU during encode/decode so ComfyUI doesn't fall back to slow multi-pass tiled decoding, while using a read-only shallow view so your shared VAE weights are never modified or degraded for later nodes.
+- **Fast, safe VAE decoding:** Keeps the 160 MB FLUX.1 VAE resident on GPU during encode/decode so ComfyUI doesn't fall back to slow multi-pass tiled decoding, casting weights per-call without modifying or degrading your shared VAE weights for later nodes.
 
 ---
 

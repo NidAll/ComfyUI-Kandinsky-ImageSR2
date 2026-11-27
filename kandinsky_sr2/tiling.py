@@ -2,14 +2,13 @@
 
 Stage 1: Load FLUX.1 VAE resident on GPU once -> exact encode all tiles across the batch -> CPU latents.
 Stage 2: Load DiT once via ComfyUI model_management -> run all tiles across the batch -> Euler step.
-Stage 3: Free DiT VRAM if needed -> load FLUX.1 VAE resident once -> decode via a non-mutating
-         shallow module view (comfy_cast_weights=True, never modifying shared VAE parameters).
+Stage 3: Free DiT VRAM if needed -> load FLUX.1 VAE resident once -> decode via scoped
+         comfy_cast_weights=True flags (preserving aimdo VBAR pins and never mutating weights).
 """
 
 from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
-import copy
 import logging
 import math
 
@@ -211,38 +210,52 @@ def _is_accelerated_flux_vae(vae) -> bool:
     )
 
 
-def _shallow_module_view(
-    module: nn.Module,
+@contextmanager
+def _scoped_vae_flags(
+    modules: list[nn.Module],
     *,
     fused_norm: bool | None = None,
     cast_weights: bool = True,
-    memo: dict[int, nn.Module] | None = None,
-) -> nn.Module:
-    """Create a shallow module view that shares parameter storage and never mutates the original VAE."""
-    if memo is None:
-        memo = {}
-    mod_id = id(module)
-    if mod_id in memo:
-        return memo[mod_id]
+):
+    """Temporarily set comfy_cast_weights/fused_norm on original VAE modules and always restore them.
 
-    view = copy.copy(module)
-    memo[mod_id] = view
-    view._modules = {
-        name: (
-            _shallow_module_view(child, fused_norm=fused_norm, cast_weights=cast_weights, memo=memo)
-            if child is not None
-            else None
-        )
-        for name, child in module._modules.items()
-    }
-    if cast_weights and hasattr(view, "comfy_cast_weights"):
-        view.comfy_cast_weights = True
-    if fused_norm is not None and hasattr(view, "fused_norm"):
-        if fused_norm and hasattr(view, "with_conv") and not getattr(view, "with_conv"):
-            view.fused_norm = False
-        else:
-            view.fused_norm = fused_norm
-    return view
+    Preserves exact Python module object identity so ComfyUI's aimdo dynamic-VRAM VBAR pins
+    (``_pins``, ``_v_signature``, ``HostBuffer``) hit cleanly instead of duplicating pinned buffers,
+    while never calling ``.to()`` or mutating any parameter weight storage.
+    """
+    saved_cast: list[tuple[nn.Module, bool, bool]] = []
+    saved_fused: list[tuple[nn.Module, bool]] = []
+    seen: set[int] = set()
+
+    try:
+        for root in modules:
+            if root is None:
+                continue
+            for mod in root.modules():
+                mid = id(mod)
+                if mid in seen:
+                    continue
+                seen.add(mid)
+                if cast_weights and hasattr(mod, "comfy_cast_weights"):
+                    in_dict = "comfy_cast_weights" in mod.__dict__
+                    prev_cast = bool(mod.__dict__["comfy_cast_weights"]) if in_dict else bool(mod.comfy_cast_weights)
+                    saved_cast.append((mod, in_dict, prev_cast))
+                    mod.comfy_cast_weights = True
+                if fused_norm is not None and hasattr(mod, "fused_norm"):
+                    saved_fused.append((mod, bool(mod.fused_norm)))
+                    if fused_norm and hasattr(mod, "with_conv") and not getattr(mod, "with_conv"):
+                        mod.fused_norm = False
+                    else:
+                        mod.fused_norm = fused_norm
+        yield
+    finally:
+        for mod, prev_fused in saved_fused:
+            mod.fused_norm = prev_fused
+        for mod, in_dict, prev_cast in saved_cast:
+            if in_dict:
+                mod.comfy_cast_weights = prev_cast
+            else:
+                mod.__dict__.pop("comfy_cast_weights", None)
 
 
 def _ensure_vae_resident(vae, headroom_bytes: int = 1536 << 20) -> None:
@@ -271,7 +284,7 @@ def _resolve_bf16_or_fp32(device: torch.device) -> torch.dtype:
 
 @contextmanager
 def _decoder_view_context(vae, *, use_fused_norm: bool, use_fp16_conv: bool):
-    """Yield ``(decode_view, target_dtype)`` without modifying any parameter or attribute on ``vae``."""
+    """Yield ``(first_stage_model, target_dtype)`` with scoped cast/fused_norm flags; never mutates weights."""
     fsm = vae.first_stage_model
     effective_fused = bool(use_fused_norm and _has_kitchen_vae_ops())
     if use_fp16_conv and effective_fused:
@@ -285,27 +298,18 @@ def _decoder_view_context(vae, *, use_fused_norm: bool, use_fp16_conv: bool):
     else:
         target_dtype = _resolve_vae_safe_dtype(vae)
 
-    # Build shallow view of the whole first_stage_model so decoder and post_quant_conv both cast per-call.
-    memo: dict[int, nn.Module] = {}
-    view = copy.copy(fsm)
-    view._modules = dict(fsm._modules)
-    view._modules["decoder"] = _shallow_module_view(
-        fsm.decoder, fused_norm=effective_fused, cast_weights=True, memo=memo
-    )
-    pqc = getattr(fsm, "post_quant_conv", None)
-    if pqc is not None:
-        view._modules["post_quant_conv"] = _shallow_module_view(
-            pqc, fused_norm=None, cast_weights=True, memo=memo
-        )
-
     orig_fp16_acc = getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", False)
-    try:
-        if use_fp16_conv and effective_fused and hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
-            torch.backends.cuda.matmul.allow_fp16_accumulation = True
-        yield view, target_dtype
-    finally:
-        if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
-            torch.backends.cuda.matmul.allow_fp16_accumulation = orig_fp16_acc
+    pqc = getattr(fsm, "post_quant_conv", None)
+    with _scoped_vae_flags([fsm.decoder], fused_norm=effective_fused, cast_weights=True), _scoped_vae_flags(
+        [pqc] if pqc is not None else [], fused_norm=None, cast_weights=True
+    ):
+        try:
+            if use_fp16_conv and effective_fused and hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
+                torch.backends.cuda.matmul.allow_fp16_accumulation = True
+            yield fsm, target_dtype
+        finally:
+            if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
+                torch.backends.cuda.matmul.allow_fp16_accumulation = orig_fp16_acc
 
 
 def _decode_latent_patch_view(
@@ -393,30 +397,29 @@ def _encode_batch_tiles(
     tile_size: int,
     pbar,
 ) -> list[list[torch.Tensor]]:
-    """Stage 1: Encode all tiles for all images in the batch with resident non-mutating VAE view."""
+    """Stage 1: Encode all tiles for all images in the batch with resident non-mutating VAE flags."""
     accelerated = _is_accelerated_flux_vae(vae)
-    enc_view = None
     enc_dtype = torch.bfloat16
     if accelerated:
         with _cuda_ctx(vae.device):
             _ensure_vae_resident(vae, headroom_bytes=1600 << 20)
             enc_dtype = _resolve_vae_safe_dtype(vae)
-            fsm = vae.first_stage_model
-            enc_view = copy.copy(fsm)
-            enc_view._modules = dict(fsm._modules)
-            # Keep fused_norm=False on encoder to avoid strip_down edge drift.
-            enc_view._modules["encoder"] = _shallow_module_view(
-                fsm.encoder, fused_norm=False, cast_weights=True
-            )
-            qc = getattr(fsm, "quant_conv", None)
-            if qc is not None:
-                enc_view._modules["quant_conv"] = _shallow_module_view(
-                    qc, fused_norm=None, cast_weights=True
-                )
 
     all_latents: list[list[torch.Tensor]] = []
-    ctx = _cuda_ctx(vae.device) if accelerated else nullcontext()
-    with ctx:
+    if accelerated:
+        fsm = vae.first_stage_model
+        qc = getattr(fsm, "quant_conv", None)
+        # Keep fused_norm=False on encoder to avoid strip_down edge drift; preserve module identity for aimdo.
+        enc_ctx = _scoped_vae_flags([fsm.encoder], fused_norm=False, cast_weights=True)
+        qc_ctx = _scoped_vae_flags([qc] if qc is not None else [], fused_norm=None, cast_weights=True)
+        dev_ctx = _cuda_ctx(vae.device)
+    else:
+        fsm = None
+        enc_ctx = nullcontext()
+        qc_ctx = nullcontext()
+        dev_ctx = nullcontext()
+
+    with dev_ctx, enc_ctx, qc_ctx:
         for plan in plans:
             padded_nchw = plan["padded_nchw"]
             tops = plan["tops"]
@@ -432,9 +435,9 @@ def _encode_batch_tiles(
                 tile_hr = F.interpolate(
                     lq_crop, size=(tile_size, tile_size), mode="bicubic", align_corners=False
                 ).clamp(0.0, 1.0)
-                if accelerated and enc_view is not None:
+                if accelerated and fsm is not None:
                     x_in = (tile_hr * 2.0 - 1.0).to(device=vae.device, dtype=enc_dtype)
-                    raw_latent = enc_view.encode(x_in)
+                    raw_latent = fsm.encode(x_in)
                     scaled_latent = raw_latent.float().mul_(VAE_SCALING_FACTOR).cpu()
                     del x_in, raw_latent
                 else:
