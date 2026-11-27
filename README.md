@@ -1,56 +1,97 @@
-# Native Kandinsky ImageSR 2.0 for ComfyUI
+# Kandinsky ImageSR 2.0 for ComfyUI
 
-Native ComfyUI custom nodes for [Kandinsky Lab's Kandinsky-ImageSR-2.0](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0) — a prompt-free, deterministic 1-step generative image super-resolution transformer supporting `2x` and `4x` upscaling with calibrated `creativity` (`0..8`).
+Native ComfyUI custom nodes for [Kandinsky Lab's Kandinsky-ImageSR-2.0](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0) — a fast, **1-step, prompt-free** generative image upscaler supporting **2×** and **4×** super-resolution.
 
-This pack requires zero ComfyUI core edits: it uses ComfyUI V3 `comfy_api.latest` nodes, `comfy.ops.mixed_precision_ops`, `CoreModelPatcher` with `fast_disk` dynamic VRAM offloading, `comfy.model_prefetch` async VBAR block lookahead, `comfy-kitchen` fused kernels (`adaln`, in-place `rms_rope_`, fused residual/activation `linear_input_act`), optional Triton fused residual/bias+AdaLN epilogues, and opaque `optimized_attention` dispatch (compatible with ComfyUI's stock **Model Attention Backend** node for INT8 Attention, SageAttention, FlashAttention-2, and PyTorch SDPA).
+No prompts, no samplers, and no edits to ComfyUI core: load the model, load the standard FLUX.1 VAE (`ae.safetensors`), connect your image, and upscale.
 
-- **Transformer weights**: MIT License (Kandinsky Lab; see [licenses/MIT-kandinsky-image-sr.txt](licenses/MIT-kandinsky-image-sr.txt)).
-- **Compatible VAE**: Standard 16-channel FLUX.1 VAE (`ae.safetensors`, Apache-2.0 by Black Forest Labs).
-- **Package code**: GPL-3.0, with attributed MIT and Apache-2.0 notices listed in [NOTICE](NOTICE).
+---
 
-## Key Optimizations
+## Quick Start
 
-1. **Precomputed FP32 modulation table folding (`2.36 GB → 58.8 MB`)**: All 50 `visual_modulation` FP32 matrices (one third of which are unused cross-attention parameters) only ever evaluate on the 19 fixed rows of `time_embed_table`. Folding them in FP32 ahead of time saves **2.31 GB** vs the official FP32 HF release (~1.13 GB vs a BF16 copy) and eliminates 51 FP32 GEMMs per tile. Unconverted single-file checkpoints are also auto-folded on load.
-2. **Fused `to_qkv` (`2560 → 7680`)**: Cuts ConvRot-256 activation rotation and dynamic INT8 quantization from `3×` to `1×` per block (100 fewer kernel launches per tile) with per-row INT8 and grouped W4A8 scales. Unfused checkpoints (`to_query`/`to_key`/`to_value`) remain supported automatically (note: fusing QKV renames weight keys relative to unfused LoRAs).
-3. **Kernel fusion & VBAR block prefetching**:
-   - `ck.adaln(..., eps=1e-5)` and in-place `ck.rms_rope_` (with CPU-built RoPE frequencies matching Diffusers without 1-ULP CUDA `exp` drift).
-   - `comfy.ops.linear_input_act` CUTLASS fused residual epilogues on quantized INT8/W4A8 weights (plus opt-in `fast_gelu_fusion` with `"gelu_tanh"`).
-   - Optional Triton fused `bias+AdaLN` (quantized path) and `gated_residual+bias+AdaLN` (dense BF16 path) epilogues with automatic eager fallback, avoiding per-block FP32 intermediate materialization.
-   - `comfy.model_prefetch` async VBAR lookahead across all 50 blocks + `out_layer` when partially offloaded, plus a measured `memory_required` override so non-FlashAttention setups do not over-reserve 3 GiB per tile.
-   - `exact_mode` toggle on the loader disables DiT kernel fusions for A/B reference parity checks.
-4. **Batch-wide 3-stage tiled runner & non-mutating FLUX.1 VAE acceleration**:
-   - Encodes all tiles across the full image batch once while the FLUX.1 VAE is resident → loads the DiT once across all tiles in the batch (with automatic FP16 overflow retry) → decodes all images once via a shallow module view (`comfy_cast_weights=True`) that never modifies the shared VAE's parameter weights or dtype.
-   - `vae_decode_mode` options:
-     - `fast_pixel_blend` *(default)*: Per-tile pixel-space Hanning blend using a resident shallow-view `comfy-kitchen` `fused_norm` + `fp16_conv3d` decoder (with automatic BF16/FP32 retry if non-finite). Closest to upstream pixel-blend sharpness.
-     - `fast_latent_blend`: Blends overlapping tiles in latent space before a VRAM-adaptive single-pass tiled decode; reduces redundant overlap decode area (~1.27× on low-VRAM 96-latent tiles, lower on larger GPUs) at the cost of slight pre-VAE smoothing.
-     - `bf16_fused_pixel_blend`: Pixel-space Hanning blend using resident `fused_norm` in BF16 (no FP16 conv).
-     - `exact_stock_pixel_blend`: Unfused stock resident decoder (`fused_norm=False`) for reference comparison.
+### 1. Install
+Requires a recent ComfyUI installation with V3 nodes (`comfy_api.latest`) and `comfy-kitchen >= 0.2.36` for the quantized / fused CUDA fast paths. No extra Python packages or runtime downloads are needed.
 
-## Checkpoint Variants
+```sh
+cd ComfyUI/custom_nodes
+git clone https://github.com/NidAll/ComfyUI-Kandinsky-ImageSR2.git
+```
 
-All three single-file `.safetensors` variants share the folded + fused-QKV native layout and drop straight into `ComfyUI/models/diffusion_models/`:
+### 2. Download Models
+- **Upscaler checkpoint** → place in `ComfyUI/models/diffusion_models/` (choose one variant below).
+- **FLUX.1 VAE (`ae.safetensors`)** → place in `ComfyUI/models/vae/`.  
+  *(Must be the standard 16-channel FLUX.1 VAE. SDXL, SD3, and FLUX.2 VAEs are incompatible and will be rejected with a clear error.)*
 
-| File | Precision | Approx. Size | Notes |
-| --- | --- | ---: | --- |
-| `kandinsky-imagesr-2.0-int8-convrot.safetensors` | **INT8 ConvRot-256** (per-row + weight-MSE scales) | **~4.00 GB** | Recommended quality/speed balance; weight reconstruction gate `rel_l2 <= 0.02` |
-| `kandinsky-imagesr-2.0-w4a8.safetensors` | **W4A8** (`asym_w4a8_int8`, G=16, ConvRot-256) | **~2.28 GB** | Low-VRAM option; fits resident on 4 GB GPUs with ~1.3–1.4 GB working headroom (weight gate `rel_l2 <= 0.12`) |
-| `kandinsky-imagesr-2.0-bf16.safetensors` | **BF16** (folded + fused-QKV) | **~7.93 GB** | Full-precision reference for 12–24+ GB GPUs |
+| Checkpoint Variant | Size | Recommended For |
+| --- | ---: | --- |
+| `kandinsky-imagesr-2.0-int8-convrot.safetensors` | **~4.00 GB** | **Recommended default** — near-lossless quality with fast INT8 execution (6–8+ GB GPUs, or 4 GB GPUs with offloading) |
+| `kandinsky-imagesr-2.0-w4a8.safetensors` | **~2.28 GB** | **Low-VRAM GPUs (4 GB)** — fits fully in VRAM so multi-tile upscales avoid PCIe offloading |
+| `kandinsky-imagesr-2.0-bf16.safetensors` | **~7.93 GB** | **Full-precision reference** (12–24+ GB GPUs) |
 
-## Installation
+*(Raw unconverted single-file checkpoints are also supported and are automatically folded on load.)*
 
-Requires ComfyUI with V3 `comfy_api.latest` and (for quantized/fused CUDA fast paths) `comfy-kitchen >= 0.2.36`.
+### 3. Run a Workflow
+Restart ComfyUI and drag in either ready-made workflow:
+- `workflows/upscale_4x.json`
+- `workflows/upscale_2x.json`
 
-1. Clone or copy this repository into `ComfyUI/custom_nodes/ComfyUI-Kandinsky-ImageSR2`.
-2. Place one of the `.safetensors` checkpoints above in `ComfyUI/models/diffusion_models/`.
-3. Place the standard 16-channel FLUX.1 VAE (`ae.safetensors`) in `ComfyUI/models/vae/`.
-4. Restart ComfyUI and import `workflows/upscale_4x.json` or `workflows/upscale_2x.json`.
+Basic graph:
 
-This pack adds no runtime network downloads and requires no extra runtime packages beyond ComfyUI's own environment.
+```text
+Kandinsky ImageSR 2.0 Model ──(MODEL)──▶ Kandinsky ImageSR 2.0 Upscale ──▶ SaveImage
+VAELoader (ae.safetensors)  ──(VAE)────▶         ▲
+LoadImage                   ──(IMAGE)──┘
+```
 
-## Reproducing Conversion & Quantization (Kaggle 2× T4 or Local)
+> **Tip:** You can optionally place ComfyUI's built-in **Model Attention Backend** node between the loader and the upscale node to pick SageAttention, INT8 Attention, FlashAttention, or SDPA. Do **not** wire this `MODEL` into `KSampler` — Kandinsky-ImageSR-2.0 is a dedicated 1-step upscaler.
 
-- **Kaggle 2× T4 notebook**: Open `notebooks/kaggle_quantize_and_upload.ipynb` on Kaggle with **GPU T4 ×2**, add your `HF_TOKEN` in Kaggle Secrets, set `HF_REPO_ID`, and click **Run All**. It downloads only the transformer shards, streams conversion without preloading all shards into RAM, quantizes with dedicated per-GPU worker queues, verifies reconstruction gates and protected tensors, and uploads all three checkpoints plus a Model Card to Hugging Face.
-- **CLI**:
+---
+
+## How to Use the Nodes & Settings
+
+### Node 1: `Kandinsky ImageSR 2.0 Model` *(category: `loaders`)*
+
+Loads the upscaler checkpoint into ComfyUI's native memory manager.
+
+| Setting | Default | What it does & when to change it |
+| --- | --- | --- |
+| **`model_name`** | — | Pick your Kandinsky-ImageSR-2.0 `.safetensors` file from `models/diffusion_models/`. |
+| **`compute_dtype`** | `auto` | Inference precision. **`auto`** picks `bfloat16` on newer GPUs (Ampere+) and `float16` on older cards (Turing) with automatic overflow protection. Leave on `auto` unless troubleshooting. |
+| **`fast_gelu_fusion`** | `false` | Fuses an approximate GELU activation directly into quantized INT8/W4A8 layers. Turning this **`true`** gives a small (~2–3%) speedup and slightly lower peak VRAM on INT8/W4A8 with virtually no visible change. Has no effect on BF16 checkpoints. |
+| **`exact_mode`** | `false` | Turns off fused kernels so the model runs in plain PyTorch math. Leave **`false`** for normal use; turn **`true`** only if you want to compare against an unfused reference. |
+
+---
+
+### Node 2: `Kandinsky ImageSR 2.0 Upscale` *(category: `image/upscaling`)*
+
+Encodes the input image, runs the 1-step upscaler across tiles, and decodes the high-resolution result.
+
+| Setting | Default | What it does & when to change it |
+| --- | --- | --- |
+| **`upscale_factor`** | `4` | Choose **`4`** (4× upscale) or **`2`** (2× upscale). Both are built into the same model. |
+| **`creativity`** | `4` | Controls how strongly the model invents fine detail (`0` to `8`).<br>• **`0–3`**: Stays very faithful to the original — best for **faces, text, and logos**.<br>• **`4`**: Upstream's recommended balance.<br>• **`5–8`**: Adds richer micro-texture (skin, hair, fabric, foliage) with a higher chance of slightly altering tiny details. |
+| **`overlap`** | `0.25` | How much adjacent tiles overlap for smooth blending (`0.0` to `0.75`). Keep at **`0.25`** to avoid tile seams. Lowering to `0.10–0.15` is faster with fewer tiles; `0.0` disables overlap cleanly without black seams (useful for quick drafts). |
+| **`tile_batch_size`** | `1` | How many 1024×1024 tiles run in parallel through the upscaler. Keep at **`1`** on 4–8 GB GPUs; increase to **`2–4`** on 16–24+ GB GPUs for faster multi-tile upscales. |
+| **`one_step_t_override`** | `auto` | Lets you pick one of the model's 19 exact internal flow timesteps manually. Leave on **`auto`** to let `creativity` + `upscale_factor` choose it for you. |
+| **`vae_decode_mode`** | `fast_pixel_blend` | Controls how tiles are decoded back into pixels:<br>• **`fast_pixel_blend`** *(default)*: Fast GPU decode with pixel-space tile blending — sharpest and closest to upstream quality.<br>• **`fast_latent_blend`**: Blends tiles before decoding; noticeably faster and lower VRAM on large multi-tile (2K/4K) images, with slightly softer overlap zones.<br>• **`bf16_fused_pixel_blend`**: Same as `fast_pixel_blend`, using BF16 instead of FP16 convolutions.<br>• **`exact_stock_pixel_blend`**: Unfused stock VAE decoding for reference comparisons. |
+
+---
+
+## What Makes This Pack Fast (Plain-English Summary)
+
+- **Removed 2.31 GB of redundant weights without losing accuracy:** In the original release, a large set of modulation layers only ever runs on 19 fixed timestep values (and a third of those weights are unused). Precomputing that small lookup table shrinks this part from **2.36 GB down to 58.8 MB** (~1.13 GB saved compared to a BF16 copy) and removes 51 matrix multiplies per tile.
+- **Combined Q/K/V projections:** Merging three separate attention projections into one cuts per-block quantized activation work by 3× (100 fewer GPU kernel launches per tile).
+- **Fused GPU operations:** Uses `comfy-kitchen` kernels and lightweight Triton kernels (with automatic PyTorch fallback) to merge normalization, positional embeddings, bias adds, and residual updates into fewer memory passes.
+- **Smart 3-stage tiling & memory streaming:** Instead of swapping the VAE and upscaler in and out of VRAM on every tile or image, the node encodes all tiles across the whole batch once, runs the upscaler once (prefetching upcoming blocks in the background when VRAM is tight), and decodes once.
+- **Fast, safe VAE decoding:** Keeps the 160 MB FLUX.1 VAE resident on GPU during encode/decode so ComfyUI doesn't fall back to slow multi-pass tiled decoding, while using a read-only shallow view so your shared VAE weights are never modified or degraded for later nodes.
+
+---
+
+## Reproducing the Quantized Checkpoints (Optional)
+
+You can rebuild all three checkpoints (`BF16`, `INT8 ConvRot`, `W4A8`) from the official Hugging Face release:
+
+- **Kaggle (2× T4 GPUs):** Upload `notebooks/kaggle_quantize_and_upload.ipynb` to Kaggle with **GPU T4 ×2**, add your `HF_TOKEN` secret, set `HF_REPO_ID` in Cell 1, and click **Run All**. It streams shards to keep RAM low, balances work across both GPUs, checks reconstruction gates, and uploads the checkpoints + model card to Hugging Face.
+- **Local CLI:**
   ```sh
   PYTHONPATH=/path/to/comfyui-native-quantizer python scripts/quantize.py \
     /path/to/Kandinsky-ImageSR-2.0/transformer \
@@ -59,14 +100,19 @@ This pack adds no runtime network downloads and requires no extra runtime packag
     --w4a8-output kandinsky-imagesr-2.0-w4a8.safetensors \
     --devices auto
   ```
-  (Weight-MSE scale search for INT8 ConvRot is enabled by default; pass `--no-mse-scales` for faster absmax scaling.)
+  *(INT8 weight-MSE scale refinement is enabled by default; pass `--no-mse-scales` for faster absmax scaling.)*
 
-## Validation
+---
 
-Run the synthetic CPU/CUDA contract tests with your ComfyUI Python interpreter (core tests run with stock ComfyUI Python; optional Diffusers/quantizer parity tests run when `diffusers` and `comfyui-native-quantizer` are available):
+## Testing & Licenses
+
+Run the synthetic tests with your ComfyUI Python interpreter (no model weights required):
 
 ```sh
 python tests/test_contracts.py
 python tests/test_contracts.py --cuda
-python scripts/validate_tiny.py
 ```
+
+- **Package code:** GPL-3.0 ([LICENSE](LICENSE)), with third-party attributions in [NOTICE](NOTICE).
+- **Kandinsky-ImageSR-2.0 model & architecture:** MIT License by Kandinsky Lab ([licenses/MIT-kandinsky-image-sr.txt](licenses/MIT-kandinsky-image-sr.txt)).
+- **FLUX.1 VAE (`ae.safetensors`):** Apache-2.0 by Black Forest Labs ([licenses/Apache-2.0.txt](licenses/Apache-2.0.txt)).
