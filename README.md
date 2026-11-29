@@ -17,7 +17,7 @@ git clone https://github.com/NidAll/ComfyUI-Kandinsky-ImageSR2.git
 ```
 
 ### 2. Download Models
-- **Upscaler checkpoint** → place in `ComfyUI/models/diffusion_models/` (choose one variant below).
+- **Upscaler checkpoint** → download from [NidAll/Kandinsky-ImageSR-2.0-ComfyUI](https://huggingface.co/NidAll/Kandinsky-ImageSR-2.0-ComfyUI) and place in `ComfyUI/models/diffusion_models/` (choose one variant below).
 - **FLUX.1 VAE (`ae.safetensors`)** → place in `ComfyUI/models/vae/`.  
   *(Must be the standard 16-channel FLUX.1 VAE. SDXL, SD3, and FLUX.2 VAEs are incompatible and will be rejected with a clear error.)*
 
