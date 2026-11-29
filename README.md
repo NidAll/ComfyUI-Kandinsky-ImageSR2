@@ -76,6 +76,24 @@ Encodes the input image, runs the 1-step upscaler across tiles, and decodes the 
 
 ---
 
+### Node 3: `Kandinsky ImageSR 2.0 Upscale (Masked Dual)` *(category: `image/upscaling`)*
+
+Applies two different creativity levels in a **single VAE encode** and a single partitioned DiT pass: `creativity_protect` (lower, more faithful) inside an optional `protect_mask` (e.g. faces, text, logos) and `creativity_base` (higher detail) everywhere else.
+
+- **Tile partitioning:** Tiles that never touch `protect_mask` run only the base DiT pass; fully protected tiles run only the protect DiT pass; only boundary tiles run both and blend smoothly in pixel space using replicate-padded Gaussian feathering.
+- **Zero-mask / equal-creativity fast path:** When `protect_mask` is omitted/empty or `creativity_base == creativity_protect` (with matching overrides), the node delegates directly to standard single-pass `upscale_images`.
+- **Outputs:** `(IMAGE, stats)` where `stats` is a JSON string reporting `factor`, resolved timesteps (`t_base`, `t_protect`), and tile counts (`base_tiles`, `protect_tiles`, `mixed_tiles`, `total_tiles`).
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| **`upscale_factor`** | `4` | Integer upscale factor (`2` or `4`), wireable directly from dynamic factor-resolver nodes. |
+| **`creativity_base`** | `6` | Creativity (`0–8`) applied outside `protect_mask`. |
+| **`creativity_protect`** | `2` | Creativity (`0–8`) applied inside `protect_mask`. |
+| **`feather_px`** | `24` | Replicate-padded Gaussian feather radius (in output pixels) along the `protect_mask` transition. |
+| **`protect_mask`** *(optional)* | — | ComfyUI `MASK` (`1.0` = protected region, `0.0` = base region); automatically resized to output dimensions. |
+
+---
+
 ## What Makes This Pack Fast (Plain-English Summary)
 
 - **Removed 2.31 GB of redundant weights without losing accuracy:** In the original release, a large set of modulation layers only ever runs on 19 fixed timestep values (and a third of those weights are unused). Precomputing that small lookup table shrinks this part from **2.36 GB down to 58.8 MB** (~1.13 GB saved compared to a BF16 copy) and removes 51 matrix multiplies per tile.
@@ -111,6 +129,8 @@ Run the synthetic tests with your ComfyUI Python interpreter (no model weights r
 ```sh
 python tests/test_contracts.py
 python tests/test_contracts.py --cuda
+python tests/test_masked_dual.py
+python tests/test_masked_dual.py --cuda
 ```
 
 - **Package code:** GPL-3.0 ([LICENSE](LICENSE)), with third-party attributions in [NOTICE](NOTICE).
