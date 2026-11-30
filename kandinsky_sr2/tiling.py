@@ -188,6 +188,15 @@ def _has_kitchen_vae_ops() -> bool:
     )
 
 
+def _supports_kitchen_fp16_conv3d(device: torch.device) -> bool:
+    """True when ``device`` supports comfy-kitchen's SM80+ CUTLASS fp16_conv3d kernel."""
+    return (
+        isinstance(device, torch.device)
+        and device.type == "cuda"
+        and torch.cuda.get_device_capability(device) >= (8, 0)
+    )
+
+
 def _is_accelerated_flux_vae(vae) -> bool:
     """True when ``vae`` is a ComfyUI FLUX.1 AutoencodingEngine on CUDA supporting comfy_cast_weights."""
     fsm = getattr(vae, "first_stage_model", None)
@@ -287,7 +296,9 @@ def _decoder_view_context(vae, *, use_fused_norm: bool, use_fp16_conv: bool):
     """Yield ``(first_stage_model, target_dtype)`` with scoped cast/fused_norm flags; never mutates weights."""
     fsm = vae.first_stage_model
     effective_fused = bool(use_fused_norm and _has_kitchen_vae_ops())
-    if use_fp16_conv and effective_fused:
+    can_fp16_conv = _supports_kitchen_fp16_conv3d(vae.device)
+    effective_fp16_conv = bool(use_fp16_conv and effective_fused and can_fp16_conv)
+    if effective_fp16_conv:
         target_dtype = torch.float16
     elif effective_fused:
         target_dtype = getattr(vae, "vae_dtype", torch.bfloat16)
@@ -304,8 +315,11 @@ def _decoder_view_context(vae, *, use_fused_norm: bool, use_fp16_conv: bool):
         [pqc] if pqc is not None else [], fused_norm=None, cast_weights=True
     ):
         try:
-            if use_fp16_conv and effective_fused and hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
-                torch.backends.cuda.matmul.allow_fp16_accumulation = True
+            if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
+                if effective_fp16_conv:
+                    torch.backends.cuda.matmul.allow_fp16_accumulation = True
+                elif not can_fp16_conv:
+                    torch.backends.cuda.matmul.allow_fp16_accumulation = False
             yield fsm, target_dtype
         finally:
             if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):

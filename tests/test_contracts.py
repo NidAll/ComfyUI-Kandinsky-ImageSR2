@@ -88,6 +88,8 @@ from kandinsky_sr2.model import (
 )
 from kandinsky_sr2.tiling import (
     VAE_DECODE_MODES,
+    _decoder_view_context,
+    _supports_kitchen_fp16_conv3d,
     boundary_aware_window,
     pad_to_min_tile,
     resolve_timestep,
@@ -568,6 +570,78 @@ class KandinskyImageSR2Contracts(unittest.TestCase):
                     if mode == "fast_pixel_blend":
                         self.assertTrue(bool(vae.first_stage_model.decoder.nan_events))
                         self.assertIn(torch.bfloat16, vae.first_stage_model.decoder.decode_dtypes_seen)
+
+    def test_fp16_conv3d_gated_on_sm80_and_clears_fp16_acc_below_sm80(self):
+        # Regression test: comfy_kitchen.fp16_conv3d requires SM80+; pre-Ampere (< sm_80) must
+        # not enable it and must force allow_fp16_accumulation=False even if launched with --fast fp16_accumulation.
+        self.assertFalse(_supports_kitchen_fp16_conv3d(torch.device("cpu")))
+        cuda_dev = torch.device("cuda:0")
+        with patch("torch.cuda.get_device_capability", return_value=(7, 5)):
+            self.assertFalse(_supports_kitchen_fp16_conv3d(cuda_dev))
+        with patch("torch.cuda.get_device_capability", return_value=(8, 0)):
+            self.assertTrue(_supports_kitchen_fp16_conv3d(cuda_dev))
+        with patch("torch.cuda.get_device_capability", return_value=(8, 6)):
+            self.assertTrue(_supports_kitchen_fp16_conv3d(cuda_dev))
+
+        class _MinimalVAE:
+            def __init__(self, device: torch.device, vae_dtype: torch.dtype):
+                self.device = device
+                self.vae_dtype = vae_dtype
+                dec = _FakeAcceleratedDecoder(torch.float32)
+                self.first_stage_model = type("_FSM", (), {"decoder": dec, "post_quant_conv": None})()
+
+        has_fp16_acc = hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation")
+        orig_acc = getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", False)
+        try:
+            # Pre-Ampere (Turing sm_75) with --fast fp16_accumulation already enabled and FP16 VAE.
+            if has_fp16_acc:
+                torch.backends.cuda.matmul.allow_fp16_accumulation = True
+            vae_fp16 = _MinimalVAE(cuda_dev, torch.float16)
+            with (
+                patch("kandinsky_sr2.tiling._has_kitchen_vae_ops", return_value=True),
+                patch("torch.cuda.get_device_capability", return_value=(7, 5)),
+            ):
+                with _decoder_view_context(vae_fp16, use_fused_norm=True, use_fp16_conv=True) as (fsm, target_dtype):
+                    self.assertEqual(target_dtype, torch.float16)
+                    self.assertTrue(fsm.decoder.fused_norm)
+                    if has_fp16_acc:
+                        self.assertFalse(torch.backends.cuda.matmul.allow_fp16_accumulation)
+            if has_fp16_acc:
+                self.assertTrue(torch.backends.cuda.matmul.allow_fp16_accumulation)
+
+            # Pre-Ampere (sm_75) with FP32 VAE and no BF16 support falls back to FP32 unfused.
+            vae_fp32 = _MinimalVAE(cuda_dev, torch.float32)
+            with (
+                patch("kandinsky_sr2.tiling._has_kitchen_vae_ops", return_value=True),
+                patch("torch.cuda.get_device_capability", return_value=(7, 5)),
+                patch("comfy.model_management.should_use_bf16", return_value=False),
+            ):
+                with _decoder_view_context(vae_fp32, use_fused_norm=True, use_fp16_conv=True) as (fsm, target_dtype):
+                    self.assertEqual(target_dtype, torch.float32)
+                    self.assertFalse(fsm.decoder.fused_norm)
+                    if has_fp16_acc:
+                        self.assertFalse(torch.backends.cuda.matmul.allow_fp16_accumulation)
+            if has_fp16_acc:
+                self.assertTrue(torch.backends.cuda.matmul.allow_fp16_accumulation)
+
+            # Ampere+ (sm_86) enables fp16_conv3d path and restores allow_fp16_accumulation on exit.
+            if has_fp16_acc:
+                torch.backends.cuda.matmul.allow_fp16_accumulation = False
+            vae_bf16 = _MinimalVAE(cuda_dev, torch.bfloat16)
+            with (
+                patch("kandinsky_sr2.tiling._has_kitchen_vae_ops", return_value=True),
+                patch("torch.cuda.get_device_capability", return_value=(8, 6)),
+            ):
+                with _decoder_view_context(vae_bf16, use_fused_norm=True, use_fp16_conv=True) as (fsm, target_dtype):
+                    self.assertEqual(target_dtype, torch.float16)
+                    self.assertTrue(fsm.decoder.fused_norm)
+                    if has_fp16_acc:
+                        self.assertTrue(torch.backends.cuda.matmul.allow_fp16_accumulation)
+            if has_fp16_acc:
+                self.assertFalse(torch.backends.cuda.matmul.allow_fp16_accumulation)
+        finally:
+            if has_fp16_acc:
+                torch.backends.cuda.matmul.allow_fp16_accumulation = orig_acc
 
     def test_rope_cpu_gpu_bit_identical_and_triton_adaln_parity(self):
         rope_cpu = build_rope_3d(1, 8, 8, axes_dims=(32, 48, 48), device=torch.device("cpu"))
