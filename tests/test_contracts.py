@@ -64,6 +64,7 @@ except ImportError:
 
 try:
     from scripts.quantize import (
+        _discover_source_files,
         build_folded_bf16_state_dict,
         run_quantized_export,
         verify_protected_tensors,
@@ -80,6 +81,7 @@ from kandinsky_sr2.integration import (
 )
 from kandinsky_sr2.model import (
     DEFAULT_BAKED_TIMESTEPS,
+    LEGACY_BAKED_TIMESTEPS,
     KandinskyImageSR2Transformer,
     VAE_SCALING_FACTOR,
     _add_bias_and_adaln,
@@ -106,10 +108,12 @@ def _make_synthetic_folded_bf16_checkpoint(
     num_blocks: int = 2,
     baked_latent_size: int = 16,
     fused_qkv: bool = True,
+    baked_timesteps: tuple[float, ...] = DEFAULT_BAKED_TIMESTEPS,
+    with_metadata: bool = True,
 ) -> None:
     torch.manual_seed(7)
     head_dim = 128
-    nt = len(DEFAULT_BAKED_TIMESTEPS)
+    nt = len(baked_timesteps)
     sd: dict[str, torch.Tensor] = {
         "visual_embeddings.in_layer.weight": (torch.randn(model_dim, 64) * 0.02).to(torch.bfloat16),
         "visual_embeddings.in_layer.bias": torch.zeros(model_dim, dtype=torch.bfloat16),
@@ -143,12 +147,14 @@ def _make_synthetic_folded_bf16_checkpoint(
         "ff_dim": ff_dim,
         "num_visual_blocks": num_blocks,
         "axes_dims": [32, 48, 48],
-        "baked_timesteps": list(DEFAULT_BAKED_TIMESTEPS),
+        "baked_timesteps": list(baked_timesteps),
         "baked_latent_size": baked_latent_size,
         "scale_factor": [1.0, 1.0, 1.0],
         "fused_qkv": fused_qkv,
         "folded_modulation": True,
     }
+    if not with_metadata:
+        cfg = {"baked_latent_size": baked_latent_size}
     save_file(sd, str(path), metadata={"kandinsky_imagesr2_config": json.dumps(cfg)})
 
 
@@ -394,6 +400,56 @@ class KandinskyImageSR2Contracts(unittest.TestCase):
         self.assertAlmostEqual(resolve_timestep(4, 4, 0.21, DEFAULT_BAKED_TIMESTEPS), 0.21)
         with self.assertRaises(ValueError):
             resolve_timestep(4, 4, "0.12345", DEFAULT_BAKED_TIMESTEPS)
+
+    def test_x1_timesteps_and_legacy_checkpoint_guidance(self):
+        self.assertEqual(len(DEFAULT_BAKED_TIMESTEPS), 26)
+        self.assertEqual(DEFAULT_BAKED_TIMESTEPS[7:], LEGACY_BAKED_TIMESTEPS)
+        self.assertAlmostEqual(resolve_timestep(1, 4, "auto", DEFAULT_BAKED_TIMESTEPS), 0.05)
+        self.assertAlmostEqual(resolve_timestep(1, 0, "auto", DEFAULT_BAKED_TIMESTEPS), 0.005)
+        self.assertAlmostEqual(resolve_timestep(1, 8, "auto", DEFAULT_BAKED_TIMESTEPS), 0.118)
+        # x2/x4 presets are unchanged by the x1 release.
+        self.assertAlmostEqual(resolve_timestep(2, 4, "auto", LEGACY_BAKED_TIMESTEPS), 0.15)
+        self.assertAlmostEqual(resolve_timestep(4, 4, "auto", LEGACY_BAKED_TIMESTEPS), 0.244)
+        # Old 19-row checkpoints still serve x1 creativity 5-8, and explain how to get 0-4.
+        self.assertAlmostEqual(resolve_timestep(1, 8, "auto", LEGACY_BAKED_TIMESTEPS), 0.118)
+        with self.assertRaisesRegex(ValueError, "26-timestep"):
+            resolve_timestep(1, 4, "auto", LEGACY_BAKED_TIMESTEPS)
+
+    def test_x1_native_resolution_and_legacy_rowcount_inference(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for label, timesteps in (("x1", DEFAULT_BAKED_TIMESTEPS), ("legacy", LEGACY_BAKED_TIMESTEPS)):
+                ckpt = Path(tmpdir) / f"{label}.safetensors"
+                # No baked_timesteps in metadata: the loader must infer them from the table row count.
+                _make_synthetic_folded_bf16_checkpoint(
+                    ckpt, baked_latent_size=16, baked_timesteps=timesteps, with_metadata=False
+                )
+                patcher = load_model(ckpt, compute_dtype=torch.bfloat16)
+                self.assertEqual(patcher.model.diffusion_model.baked_timesteps, timesteps)
+
+            patcher = load_model(Path(tmpdir) / "x1.safetensors", compute_dtype=torch.bfloat16)
+            with torch.no_grad():
+                patcher.model.diffusion_model.out_layer.out_layer.weight.zero_()
+                patcher.model.diffusion_model.out_layer.out_layer.bias.zero_()
+            img = torch.rand(1, 200, 168, 3, dtype=torch.float32)
+            orig_interp = F.interpolate
+            calls = []
+
+            def _spy(*args, **kwargs):
+                if kwargs.get("mode") == "bicubic":
+                    calls.append(kwargs.get("size"))
+                return orig_interp(*args, **kwargs)
+
+            for mode in ("fast_pixel_blend", "fast_latent_blend"):
+                with patch.object(F, "interpolate", _spy):
+                    out = upscale_images(
+                        patcher, _FakeVAE(latent_size=16), img, upscale_factor=1, creativity=4,
+                        overlap=0.25, vae_decode_mode=mode,
+                    )
+                self.assertEqual(tuple(out.shape), (1, 200, 168, 3), mode)
+                self.assertTrue(torch.isfinite(out).all())
+            self.assertEqual(calls, [], "x1 must not resample tiles")
+            with self.assertRaises(ValueError):
+                upscale_images(patcher, _FakeVAE(latent_size=16), img, upscale_factor=3)
 
     def test_tiling_math_and_overlap_zero_no_black_seams(self):
         self.assertEqual(tile_positions(100, 256, 192), [0])
@@ -767,6 +823,104 @@ class KandinskyImageSR2Contracts(unittest.TestCase):
                         out_fast = dit(x_in, t_tensor, transformer_options={"fast_gelu_fusion": True}).float()
                     cos_fast = F.cosine_similarity(out.flatten(), out_fast.flatten(), dim=0).item()
                     self.assertGreater(cos_fast, 0.999, f"{label} fast_gelu cosine {cos_fast:.6f}")
+
+    @unittest.skipUnless(_HAS_DIFFUSERS and _HAS_QUANTIZER, "Requires diffusers and comfyui-native-quantizer")
+    def test_x1_release_fp32_rebuild_and_upstream_bf16_table(self):
+        torch.manual_seed(11)
+        ref = _ReferenceBakedTransformer(
+            model_dim=256, ff_dim=512, time_dim=64, num_visual_blocks=2, baked_latent_size=16
+        ).eval()
+        full = {k: v.detach().cpu().contiguous() for k, v in ref.state_dict().items()}
+        for k in list(full):
+            if not any(tag in k for tag in ("modulation", "time_embed_table", "xattn_bias_table")):
+                full[k] = full[k].to(torch.bfloat16)
+        legacy_rows = slice(7, None)
+        te = full["time_embed_table"]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            # First release: FP32 visual_modulation linears, 19 rows (shared with rows 7..25 of the new one).
+            old_dir = tmp / "old"
+            old_dir.mkdir()
+            old_sd = dict(full)
+            old_sd["time_embed_table"] = te[legacy_rows].contiguous()
+            for i in range(2):
+                k = f"visual_transformer_blocks.{i}.xattn_bias_table"
+                old_sd[k] = full[k][legacy_rows].contiguous()
+            save_file(old_sd, str(old_dir / "diffusion_pytorch_model.safetensors"))
+            (old_dir / "config.json").write_text(json.dumps({"baked_timesteps": list(LEGACY_BAKED_TIMESTEPS)}))
+
+            # Current release: 26 rows, upstream-baked BF16 visual_modulation_table, no block linears.
+            new_dir = tmp / "new"
+            new_dir.mkdir()
+            new_sd = dict(full)
+            exact_tables = {}
+            for i in range(2):
+                pfx = f"visual_transformer_blocks.{i}.visual_modulation.out_layer."
+                w, b = new_sd.pop(pfx + "weight"), new_sd.pop(pfx + "bias")
+                sa, _, ff = torch.chunk(F.linear(F.silu(te), w, b), 3, dim=-1)
+                exact_tables[i] = torch.cat((sa, ff), dim=-1)
+                new_sd[f"visual_transformer_blocks.{i}.visual_modulation_table"] = exact_tables[i].to(torch.bfloat16)
+            save_file(new_sd, str(new_dir / "diffusion_pytorch_model.safetensors"))
+            new_cfg = {"baked_timesteps": list(DEFAULT_BAKED_TIMESTEPS), "baked_latent_size": 16}
+            (new_dir / "config.json").write_text(json.dumps(new_cfg))
+
+            new_shards, new_cfg_read = _discover_source_files(new_dir)
+            old_shards, old_cfg_read = _discover_source_files(old_dir)
+            rebuilt, meta, stats = build_folded_bf16_state_dict(
+                new_shards, new_cfg_read, modulation_shards=old_shards, modulation_cfg=old_cfg_read,
+                modulation_source_ref="old",
+            )
+            self.assertEqual(stats["modulation_precision"], "fp32")
+            self.assertEqual(stats["modulation_rows_matched"], len(LEGACY_BAKED_TIMESTEPS))
+            self.assertLess(stats["upstream_table_rel_l2_max"], 0.01)
+            self.assertEqual(meta["modulation_source"], "old")
+            for i in range(2):
+                table = rebuilt[f"visual_transformer_blocks.{i}.modulation_table"]
+                self.assertEqual(table.dtype, torch.float32)
+                self.assertEqual(tuple(table.shape), (26, 6, 256))
+                self.assertTrue(torch.equal(table.reshape(26, -1), exact_tables[i]))
+                self.assertNotIn(f"visual_transformer_blocks.{i}.visual_modulation_table", rebuilt)
+            self.assertEqual(json.loads(meta["kandinsky_imagesr2_config"])["baked_timesteps"], list(DEFAULT_BAKED_TIMESTEPS))
+
+            upcast, _, up_stats = build_folded_bf16_state_dict(new_shards, new_cfg_read)
+            self.assertEqual(up_stats["modulation_precision"], "bf16-upcast")
+            self.assertTrue(torch.equal(
+                upcast["visual_transformer_blocks.0.modulation_table"].reshape(26, -1),
+                exact_tables[0].to(torch.bfloat16).float(),
+            ))
+
+            # A modulation source from a different model must be rejected.
+            bad_dir = tmp / "bad"
+            bad_dir.mkdir()
+            bad_sd = dict(old_sd)
+            bad_sd["time_embed_table"] = old_sd["time_embed_table"] + 1e-3
+            save_file(bad_sd, str(bad_dir / "diffusion_pytorch_model.safetensors"))
+            (bad_dir / "config.json").write_text(json.dumps({"baked_timesteps": list(LEGACY_BAKED_TIMESTEPS)}))
+            bad_shards, bad_cfg = _discover_source_files(bad_dir)
+            with self.assertRaisesRegex(ValueError, "not the same model"):
+                build_folded_bf16_state_dict(new_shards, new_cfg_read, modulation_shards=bad_shards, modulation_cfg=bad_cfg)
+
+            # Converted FP32 rebuild and the raw upstream file both match the reference at an x1 timestep.
+            rebuilt_path = tmp / "rebuilt.safetensors"
+            save_file(rebuilt, str(rebuilt_path), metadata=meta)
+            raw_new_path = tmp / "raw_new.safetensors"
+            save_file(new_sd, str(raw_new_path), metadata={"config": json.dumps(new_cfg)})
+
+            x_in = torch.randn(1, 16, 16, 16, dtype=torch.bfloat16)
+            t_idx = DEFAULT_BAKED_TIMESTEPS.index(0.05)
+            for name, prm in ref.named_parameters():
+                if not any(tag in name for tag in ("modulation", "time_embed_table", "xattn_bias_table")):
+                    prm.data = prm.data.to(torch.bfloat16)
+            with torch.no_grad():
+                ref_out = ref(x_in, t_idx).float()
+            for label, path in (("fp32_rebuild", rebuilt_path), ("raw_upstream_bf16_table", raw_new_path)):
+                dit = load_model(path, compute_dtype=torch.bfloat16).model.diffusion_model
+                self.assertEqual(dit.baked_timesteps, DEFAULT_BAKED_TIMESTEPS, label)
+                with torch.no_grad():
+                    out = dit(x_in, torch.tensor([t_idx], dtype=torch.long)).float()
+                cos = F.cosine_similarity(ref_out.flatten(), out.flatten(), dim=0).item()
+                self.assertGreater(cos, 0.999, f"{label}: cosine {cos:.6f}")
 
     def test_kaggle_notebook_sync_hygiene_and_licenses(self):
         # #45: MIT license file must be shipped alongside Apache-2.0.

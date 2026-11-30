@@ -1,6 +1,6 @@
 # Kandinsky ImageSR 2.0 for ComfyUI
 
-Native ComfyUI custom nodes for [Kandinsky Lab's Kandinsky-ImageSR-2.0](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0) — a fast, **1-step, prompt-free** generative image upscaler supporting **2×** and **4×** super-resolution.
+Native ComfyUI custom nodes for [Kandinsky Lab's Kandinsky-ImageSR-2.0](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0) — a fast, **1-step, prompt-free** generative image upscaler supporting **2×** and **4×** super-resolution, plus **1×** native-resolution enhancement (same size, sharper detail).
 
 No prompts, no samplers, and no edits to ComfyUI core: load the model, load the standard FLUX.1 VAE (`ae.safetensors`), connect your image, and upscale.
 
@@ -25,14 +25,17 @@ git clone https://github.com/NidAll/ComfyUI-Kandinsky-ImageSR2.git
 | --- | ---: | --- |
 | `kandinsky-imagesr-2.0-int8-convrot.safetensors` | **~4.00 GB** | **Recommended default** — near-lossless quality with fast INT8 execution (6–8+ GB GPUs, or 4 GB GPUs with offloading) |
 | `kandinsky-imagesr-2.0-w4a8.safetensors` | **~2.28 GB** | **Low-VRAM GPUs (4 GB)** — fits fully in VRAM so multi-tile upscales avoid PCIe offloading |
-| `kandinsky-imagesr-2.0-bf16.safetensors` | **~7.93 GB** | **Full-precision reference** (12–24+ GB GPUs) |
+| `kandinsky-imagesr-2.0-bf16.safetensors` | **~7.95 GB** | **Full-precision reference** (12–24+ GB GPUs) |
 
-*(Raw unconverted single-file checkpoints are also supported and are automatically folded on load.)*
+*(Raw unconverted single-file checkpoints from either upstream release are also supported and are automatically folded on load. The current upstream file stores its modulation tables in BF16; the converted checkpoints above carry them in exact FP32.)*
+
+> **1× mode needs the 26-timestep checkpoints** (upstream x1 release, Nov 2026). Checkpoints downloaded before that bake only 19 timesteps: they still run 2×/4× unchanged and 1× at creativity `5–8`, and report a clear error for 1× creativity `0–4`. Re-download your variant to get the full 1× range.
 
 ### 3. Run a Workflow
 Restart ComfyUI and drag in either ready-made workflow:
 - `workflows/upscale_4x.json`
 - `workflows/upscale_2x.json`
+- `workflows/upscale_1x.json` (native-resolution enhancement)
 
 Basic graph:
 
@@ -67,11 +70,11 @@ Encodes the input image, runs the 1-step upscaler across tiles, and decodes the 
 
 | Setting | Default | What it does & when to change it |
 | --- | --- | --- |
-| **`upscale_factor`** | `4` | Choose **`4`** (4× upscale) or **`2`** (2× upscale). Both are built into the same model. |
-| **`creativity`** | `4` | Controls how strongly the model invents fine detail (`0` to `8`).<br>• **`0–3`**: Stays very faithful to the original — best for **faces, text, and logos**.<br>• **`4`**: Upstream's recommended balance.<br>• **`5–8`**: Adds richer micro-texture (skin, hair, fabric, foliage) with a higher chance of slightly altering tiny details. |
+| **`upscale_factor`** | `4` | Choose **`4`** (4× upscale), **`2`** (2× upscale), or **`1`** (native-resolution enhancement: same size, sharper detail). All are built into the same model. |
+| **`creativity`** | `4` | Controls how strongly the model invents fine detail (`0` to `8`).<br>• **`0–3`**: Stays very faithful to the original — best for **faces, text, and logos**.<br>• **`4`**: Upstream's recommended balance (flow timestep `0.244` at 4×, `0.15` at 2×, `0.05` at 1×).<br>• **`5–8`**: Adds richer micro-texture (skin, hair, fabric, foliage) with a higher chance of slightly altering tiny details. |
 | **`overlap`** | `0.25` | How much adjacent tiles overlap for smooth blending (`0.0` to `0.75`). Keep at **`0.25`** to avoid tile seams. Lowering to `0.10–0.15` is faster with fewer tiles; `0.0` disables overlap cleanly without black seams (useful for quick drafts). |
 | **`tile_batch_size`** | `1` | How many 1024×1024 tiles run in parallel through the upscaler. Keep at **`1`** on 4–8 GB GPUs; increase to **`2–4`** on 16–24+ GB GPUs for faster multi-tile upscales. |
-| **`one_step_t_override`** | `auto` | Lets you pick one of the model's 19 exact internal flow timesteps manually. Leave on **`auto`** to let `creativity` + `upscale_factor` choose it for you. |
+| **`one_step_t_override`** | `auto` | Lets you pick one of the model's 26 exact internal flow timesteps manually (`0.005–0.118` suit 1×, `0.07–0.30` 2×, `0.17–0.38` 4×). Leave on **`auto`** to let `creativity` + `upscale_factor` choose it for you. |
 | **`vae_decode_mode`** | `fast_pixel_blend` | Controls how tiles are decoded back into pixels:<br>• **`fast_pixel_blend`** *(default)*: Fast GPU decode with pixel-space tile blending — sharpest and closest to upstream quality.<br>• **`fast_latent_blend`**: Blends tiles before decoding; noticeably faster and lower VRAM on large multi-tile (2K/4K) images, with slightly softer overlap zones.<br>• **`bf16_fused_pixel_blend`**: Same as `fast_pixel_blend`, using BF16 instead of FP16 convolutions.<br>• **`exact_stock_pixel_blend`**: Unfused stock VAE decoding for reference comparisons. |
 
 ---
@@ -86,7 +89,7 @@ Applies two different creativity levels in a **single VAE encode** and a single 
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| **`upscale_factor`** | `4` | Integer upscale factor (`2` or `4`), wireable directly from dynamic factor-resolver nodes. |
+| **`upscale_factor`** | `4` | Integer factor `1`, `2` or `4` (other values are rejected), wireable directly from dynamic factor-resolver nodes. |
 | **`creativity_base`** | `6` | Creativity (`0–8`) applied outside `protect_mask`. |
 | **`creativity_protect`** | `2` | Creativity (`0–8`) applied inside `protect_mask`. |
 | **`feather_px`** | `24` | Replicate-padded Gaussian feather radius (in output pixels) along the `protect_mask` transition. |
@@ -96,7 +99,7 @@ Applies two different creativity levels in a **single VAE encode** and a single 
 
 ## What Makes This Pack Fast (Plain-English Summary)
 
-- **Removed 2.31 GB of redundant weights without losing accuracy:** In the original release, a large set of modulation layers only ever runs on 19 fixed timestep values (and a third of those weights are unused). Precomputing that small lookup table shrinks this part from **2.36 GB down to 58.8 MB** (~1.13 GB saved compared to a BF16 copy) and removes 51 matrix multiplies per tile.
+- **Removed 2.31 GB of redundant weights without losing accuracy:** In the original release, a large set of modulation layers only ever runs on 26 fixed timestep values (and a third of those weights are unused). Precomputing that small FP32 lookup table shrinks this part from **2.36 GB down to ~80 MB** and removes 51 matrix multiplies per tile. (Upstream now ships a similar table, but in BF16; ours keeps FP32.)
 - **Combined Q/K/V projections:** Merging three separate attention projections into one cuts per-block quantized activation work by 3× (100 fewer GPU kernel launches per tile).
 - **Fused GPU operations:** Uses `comfy-kitchen` kernels and lightweight Triton kernels (with automatic PyTorch fallback) to merge normalization, positional embeddings, bias adds, and residual updates into fewer memory passes.
 - **Smart 3-stage tiling & memory streaming:** Instead of swapping the VAE and upscaler in and out of VRAM on every tile or image, the node encodes all tiles across the whole batch once, runs the upscaler once (prefetching upcoming blocks in the background when VRAM is tight), and decodes once.
@@ -106,13 +109,14 @@ Applies two different creativity levels in a **single VAE encode** and a single 
 
 ## Reproducing the Quantized Checkpoints (Optional)
 
-You can rebuild all three checkpoints (`BF16`, `INT8 ConvRot`, `W4A8`) from the official Hugging Face release:
+You can rebuild all three checkpoints (`BF16`, `INT8 ConvRot`, `W4A8`) from the official Hugging Face release. The current release ships its block modulation as a BF16 table, so the converter also reads the first release's FP32 `visual_modulation` weights (`--modulation-source`) and rebuilds exact FP32 tables for all 26 timesteps. It checks that both releases share identical `time_embed_table` rows and that the rebuild matches the upstream BF16 table to rounding error.
 
-- **Kaggle (2× T4 GPUs):** Upload `notebooks/kaggle_quantize_and_upload.ipynb` to Kaggle with **GPU T4 ×2**, add your `HF_TOKEN` secret, set `HF_REPO_ID` in Cell 1, and click **Run All**. It streams shards to keep RAM low, balances work across both GPUs, checks reconstruction gates, and uploads the checkpoints + model card to Hugging Face.
+- **Kaggle (2× T4 GPUs):** Upload `notebooks/kaggle_quantize_and_upload.ipynb` to Kaggle with **GPU T4 ×2**, add your `HF_TOKEN` secret, set `HF_REPO_ID` in Cell 1, and click **Run All**. It downloads the current release, range-reads only the ~2.4 GB of FP32 modulation weights from the first release, balances work across both GPUs, checks reconstruction gates, and uploads the checkpoints + model card to Hugging Face.
 - **Local CLI:**
   ```sh
   PYTHONPATH=/path/to/comfyui-native-quantizer python scripts/quantize.py \
     /path/to/Kandinsky-ImageSR-2.0/transformer \
+    --modulation-source /path/to/first-release/transformer \
     --bf16-output kandinsky-imagesr-2.0-bf16.safetensors \
     --int8-output kandinsky-imagesr-2.0-int8-convrot.safetensors \
     --w4a8-output kandinsky-imagesr-2.0-w4a8.safetensors \

@@ -41,7 +41,8 @@ except ImportError:
     tl = None
     _TRITON_AVAILABLE = False
 
-DEFAULT_BAKED_TIMESTEPS: tuple[float, ...] = (
+# 19-row tables shipped by the first upstream release (x2/x4 only).
+LEGACY_BAKED_TIMESTEPS: tuple[float, ...] = (
     0.07,
     0.086,
     0.1,
@@ -63,12 +64,33 @@ DEFAULT_BAKED_TIMESTEPS: tuple[float, ...] = (
     0.38,
 )
 
-DEFAULT_TIMESTEPS: dict[int, float] = {2: 0.15, 4: 0.244}
+# Low-noise rows added upstream for native-resolution (x1) enhancement; they precede the legacy rows.
+X1_ONLY_TIMESTEPS: tuple[float, ...] = (0.005, 0.01, 0.015, 0.02, 0.025, 0.035, 0.05)
+
+# 26-row tables of the current upstream release (x1/x2/x4).
+DEFAULT_BAKED_TIMESTEPS: tuple[float, ...] = X1_ONLY_TIMESTEPS + LEGACY_BAKED_TIMESTEPS
+
+UPSCALE_FACTORS: tuple[int, ...] = (1, 2, 4)
 
 CREATIVITY_TIMESTEPS: dict[int, tuple[float, ...]] = {
+    1: (0.005, 0.015, 0.025, 0.035, 0.05, 0.07, 0.086, 0.1, 0.118),
     2: (0.07, 0.086, 0.118, 0.134, 0.15, 0.18, 0.21, 0.27, 0.30),
     4: (0.17, 0.1885, 0.207, 0.2255, 0.244, 0.278, 0.312, 0.346, 0.38),
 }
+
+DEFAULT_TIMESTEPS: dict[int, float] = {factor: values[4] for factor, values in CREATIVITY_TIMESTEPS.items()}
+
+
+def baked_timesteps_for_rows(num_rows: int) -> tuple[float, ...]:
+    """Infer the baked timestep list from table row count when checkpoint metadata lacks it."""
+    for candidate in (DEFAULT_BAKED_TIMESTEPS, LEGACY_BAKED_TIMESTEPS):
+        if len(candidate) == num_rows:
+            return candidate
+    raise ValueError(
+        f"Cannot infer baked_timesteps for {num_rows} table rows without checkpoint metadata "
+        f"(known layouts: {len(DEFAULT_BAKED_TIMESTEPS)} or {len(LEGACY_BAKED_TIMESTEPS)} rows)"
+    )
+
 
 VAE_SCALING_FACTOR: float = 0.3611
 LAYERNORM_EPS: float = 1e-5

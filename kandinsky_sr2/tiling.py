@@ -23,6 +23,8 @@ import comfy.utils
 from .model import (
     CREATIVITY_TIMESTEPS,
     DEFAULT_TIMESTEPS,
+    UPSCALE_FACTORS,
+    X1_ONLY_TIMESTEPS,
     KandinskyImageSR2Transformer,
     VAE_SCALING_FACTOR,
     build_rope_3d,
@@ -119,6 +121,13 @@ def resolve_timestep(
         else:
             timestep = DEFAULT_TIMESTEPS.get(upscale_factor, 0.244)
     if not any(abs(timestep - v) <= 1e-6 for v in baked_timesteps):
+        if any(abs(timestep - v) <= 1e-6 for v in X1_ONLY_TIMESTEPS):
+            raise ValueError(
+                f"Timestep {timestep} (x{upscale_factor}, creativity {creativity}) needs the 26-timestep "
+                "checkpoint release with x1 support; this checkpoint only bakes "
+                f"{len(baked_timesteps)} timesteps. Re-download the updated checkpoint, or pick "
+                "creativity 5-8 for x1."
+            )
         raise ValueError(
             f"Requested timestep {timestep} is not in baked_timesteps: {list(baked_timesteps)}"
         )
@@ -446,9 +455,13 @@ def _encode_batch_tiles(
                 comfy.model_management.throw_exception_if_processing_interrupted()
                 top, left = tops[row], lefts[col]
                 lq_crop = padded_nchw[:, :, top : top + lq_tile, left : left + lq_tile]
-                tile_hr = F.interpolate(
-                    lq_crop, size=(tile_size, tile_size), mode="bicubic", align_corners=False
-                ).clamp(0.0, 1.0)
+                if lq_tile == tile_size:
+                    # x1 native-resolution enhancement: upstream skips the resampler entirely.
+                    tile_hr = lq_crop.clamp(0.0, 1.0)
+                else:
+                    tile_hr = F.interpolate(
+                        lq_crop, size=(tile_size, tile_size), mode="bicubic", align_corners=False
+                    ).clamp(0.0, 1.0)
                 if accelerated and fsm is not None:
                     x_in = (tile_hr * 2.0 - 1.0).to(device=vae.device, dtype=enc_dtype)
                     raw_latent = fsm.encode(x_in)
@@ -784,6 +797,8 @@ def upscale_images(
             f"Unsupported vae_decode_mode {vae_decode_mode!r}; expected one of {VAE_DECODE_MODES}"
         )
 
+    if upscale_factor not in UPSCALE_FACTORS:
+        raise ValueError(f"upscale_factor must be one of {UPSCALE_FACTORS}, got {upscale_factor!r}")
     dit = _validate_model_and_vae(model_patcher, vae)
     timestep = resolve_timestep(
         upscale_factor=upscale_factor,

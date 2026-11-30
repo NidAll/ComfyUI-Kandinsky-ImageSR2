@@ -1,9 +1,13 @@
 """Resumable, dual-GPU Kandinsky-ImageSR-2.0 converter & quantizer for ComfyUI.
 
 Produces ComfyUI-ready single-file safetensors checkpoints:
-  1. BF16 (FP32 modulation-folded, optionally QKV-fused) -- ~7.93 GB (2.31 GB smaller than official FP32 HF release)
+  1. BF16 (FP32 modulation-folded, optionally QKV-fused) -- ~7.95 GB (2.3 GB smaller than the first FP32-modulation release)
   2. INT8 ConvRot-256 (per-row FP32 scales + weight-MSE scale search by default) -- ~4.00 GB
   3. W4A8 (asym_w4a8_int8, G=16, ConvRot-256, adaptive Lloyd-Max codebook) -- ~2.28 GB
+
+Since the upstream x1 release (26 baked timesteps, BF16 ``visual_modulation_table``), pass the
+first release's FP32 ``visual_modulation`` weights via ``--modulation-source`` to rebuild exact FP32
+tables for all 26 timesteps; without it the upstream BF16 table is upcast to FP32.
 
 Designed for both Kaggle 2x T4 (sm_75, 2x16 GB VRAM) parallel conversion and local hosts.
 Uses pure PyTorch codecs from ``comfyui-native-quantizer`` (no comfy-kitchen binary required
@@ -39,8 +43,19 @@ from native_quantizer.codecs.w4a8 import (
 )
 from native_quantizer.optimization import OptimizationConfig
 
-SOURCE_REPO_DEFAULT = "kandinskylab/Kandinsky-ImageSR-2.0@7d5b5ed7def0b45b98f398c0b295a6b1658863db"
-RECIPE_VERSION = "kandinsky-imagesr2-native-v1"
+SOURCE_REPO_DEFAULT = "kandinskylab/Kandinsky-ImageSR-2.0@3dd0e6aefb1e86b2af95f01f0599195d68e610cd"
+MODULATION_SOURCE_REF_DEFAULT = "kandinskylab/Kandinsky-ImageSR-2.0@7d5b5ed7def0b45b98f398c0b295a6b1658863db"
+RECIPE_VERSION = "kandinsky-imagesr2-native-v2"
+
+# Upstream-baked BF16 tables are rounded copies of the FP32 projection; a layout or source mismatch
+# shows up as O(1) relative error, BF16 rounding as O(1e-3).
+UPSTREAM_TABLE_REL_L2_LIMIT = 0.02
+
+LEGACY_BAKED_TIMESTEPS = (
+    0.07, 0.086, 0.1, 0.118, 0.134, 0.15, 0.17, 0.18, 0.1885, 0.207,
+    0.21, 0.2255, 0.244, 0.27, 0.278, 0.3, 0.312, 0.346, 0.38,
+)
+X1_BAKED_TIMESTEPS = (0.005, 0.01, 0.015, 0.02, 0.025, 0.035, 0.05) + LEGACY_BAKED_TIMESTEPS
 
 QUANTIZE_PATTERN = re.compile(
     r"^visual_transformer_blocks\.\d+\."
@@ -153,16 +168,52 @@ class _ShardReader:
         return handle.get_tensor(key)
 
 
+def _check_modulation_source_rows(
+    time_embed_table: torch.Tensor,
+    baked_timesteps: list[float],
+    mod_time_embed: torch.Tensor,
+    mod_timesteps: list[float],
+) -> int:
+    """Prove the modulation source is the same model: its time_embed rows must match the main source."""
+    if mod_time_embed.shape[-1] != time_embed_table.shape[-1]:
+        raise ValueError("Modulation source time_embed_table width does not match the main source")
+    if len(mod_timesteps) != mod_time_embed.shape[0]:
+        raise ValueError("Modulation source baked_timesteps count does not match its time_embed_table rows")
+    matched = 0
+    for j, t in enumerate(mod_timesteps):
+        hits = [i for i, v in enumerate(baked_timesteps) if abs(v - t) <= 1e-6]
+        if not hits:
+            continue
+        if not torch.equal(time_embed_table[hits[0]], mod_time_embed[j]):
+            raise ValueError(
+                f"time_embed_table row for t={t} differs between the main and modulation sources; "
+                "they are not the same model release"
+            )
+        matched += 1
+    if matched == 0:
+        raise ValueError("Modulation source shares no baked timestep with the main source")
+    return matched
+
+
 def build_folded_bf16_state_dict(
     shards: list[Path],
     source_cfg: dict[str, Any],
     *,
     fuse_qkv: bool = True,
     source_ref: str = SOURCE_REPO_DEFAULT,
+    modulation_shards: list[Path] | None = None,
+    modulation_cfg: dict[str, Any] | None = None,
+    modulation_source_ref: str | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict[str, str], dict[str, Any]]:
-    """Stream shards lazily, fold visual_modulation -> FP32 modulation_table, optionally fuse QKV."""
-    with _ShardReader(shards) as reader:
+    """Stream shards lazily, fold visual_modulation -> FP32 modulation_table, optionally fuse QKV.
+
+    Per block the FP32 table comes from, in order: FP32 ``visual_modulation`` linears in the main
+    source, the same linears in ``modulation_shards`` (evaluated on the main source's
+    ``time_embed_table``), or the main source's upstream BF16 ``visual_modulation_table`` upcast.
+    """
+    with _ShardReader(shards) as reader, _ShardReader(modulation_shards or []) as mod_reader:
         all_keys = set(reader.index.keys())
+        mod_keys = set(mod_reader.index.keys())
         num_blocks = _count_blocks(all_keys)
         if num_blocks == 0:
             raise ValueError("Source checkpoint contains no visual_transformer_blocks.* keys")
@@ -173,6 +224,23 @@ def build_folded_bf16_state_dict(
         consumed: set[str] = set()
         out: dict[str, torch.Tensor] = {}
         mod_fold_max_diff = 0.0
+        upstream_table_rel_l2_max = None
+        modulation_precision = "fp32"
+        modulation_rows_matched = None
+
+        num_rows = int(reader.get("visual_transformer_blocks.0.xattn_bias_table").shape[0])
+        if "baked_timesteps" in source_cfg:
+            baked_timesteps = [float(v) for v in source_cfg["baked_timesteps"]]
+        elif num_rows == len(X1_BAKED_TIMESTEPS):
+            baked_timesteps = list(X1_BAKED_TIMESTEPS)
+        elif num_rows == len(LEGACY_BAKED_TIMESTEPS):
+            baked_timesteps = list(LEGACY_BAKED_TIMESTEPS)
+        else:
+            raise ValueError(f"Cannot infer baked_timesteps for {num_rows} table rows; add config.json")
+        if len(baked_timesteps) != num_rows:
+            raise ValueError(
+                f"baked_timesteps count ({len(baked_timesteps)}) does not match table rows ({num_rows})"
+            )
 
         # 1. Fold modulation tables on the fly (never holds all 2.36 GB of raw FP32 weights at once).
         if not already_folded:
@@ -182,35 +250,85 @@ def build_folded_bf16_state_dict(
             consumed.add("time_embed_table")
             activated = F.silu(time_embed_table)
 
+            if mod_keys:
+                if "time_embed_table" not in mod_keys:
+                    raise ValueError("Modulation source is missing time_embed_table")
+                mod_cfg = modulation_cfg or {}
+                mod_time_embed = mod_reader.get("time_embed_table").float()
+                mod_timesteps = [
+                    float(v)
+                    for v in mod_cfg.get(
+                        "baked_timesteps",
+                        LEGACY_BAKED_TIMESTEPS if mod_time_embed.shape[0] == len(LEGACY_BAKED_TIMESTEPS) else (),
+                    )
+                ]
+                modulation_rows_matched = _check_modulation_source_rows(
+                    time_embed_table, baked_timesteps, mod_time_embed, mod_timesteps
+                )
+                del mod_time_embed
+
             for i in range(num_blocks):
                 w_key = f"visual_transformer_blocks.{i}.visual_modulation.out_layer.weight"
                 b_key = f"visual_transformer_blocks.{i}.visual_modulation.out_layer.bias"
-                w = reader.get(w_key).float()
-                consumed.add(w_key)
-                b = None
-                if b_key in all_keys:
-                    b = reader.get(b_key).float()
-                    consumed.add(b_key)
-                full = F.linear(activated, w, b)
-                sa_p, _dead_cross, ff_p = torch.chunk(full, 3, dim=-1)
-                model_dim = sa_p.shape[-1] // 3
-                table = torch.cat((sa_p, ff_p), dim=-1).view(-1, 6, model_dim).contiguous()
-                ref0 = F.linear(F.silu(time_embed_table[:1]), w, b)
-                ref_sa, _, ref_ff = torch.chunk(ref0, 3, dim=-1)
-                diff = (
-                    table[:1].reshape(1, -1) - torch.cat((ref_sa, ref_ff), dim=-1)
-                ).abs().max().item()
-                mod_fold_max_diff = max(mod_fold_max_diff, diff)
+                table_key = f"visual_transformer_blocks.{i}.visual_modulation_table"
+                upstream_table = None
+                if table_key in all_keys:
+                    upstream_table = reader.get(table_key).float()
+                    consumed.add(table_key)
+
+                if w_key in all_keys:
+                    w_src = reader
+                    consumed.add(w_key)
+                elif w_key in mod_keys:
+                    w_src = mod_reader
+                else:
+                    w_src = None
+
+                if w_src is not None:
+                    w = w_src.get(w_key).float()
+                    b = None
+                    if b_key in all_keys or b_key in mod_keys:
+                        b = (reader if b_key in all_keys else mod_reader).get(b_key).float()
+                        consumed.add(b_key)
+                    full = F.linear(activated, w, b)
+                    sa_p, _dead_cross, ff_p = torch.chunk(full, 3, dim=-1)
+                    model_dim = sa_p.shape[-1] // 3
+                    table = torch.cat((sa_p, ff_p), dim=-1).view(-1, 6, model_dim).contiguous()
+                    ref0 = F.linear(F.silu(time_embed_table[:1]), w, b)
+                    ref_sa, _, ref_ff = torch.chunk(ref0, 3, dim=-1)
+                    diff = (
+                        table[:1].reshape(1, -1) - torch.cat((ref_sa, ref_ff), dim=-1)
+                    ).abs().max().item()
+                    mod_fold_max_diff = max(mod_fold_max_diff, diff)
+                    del w, b, full, sa_p, _dead_cross, ff_p
+                    if upstream_table is not None:
+                        rel_l2, _ = _rel_l2_and_cos(upstream_table, table.reshape(upstream_table.shape))
+                        upstream_table_rel_l2_max = max(upstream_table_rel_l2_max or 0.0, rel_l2)
+                        if rel_l2 > UPSTREAM_TABLE_REL_L2_LIMIT:
+                            raise ValueError(
+                                f"block {i}: FP32 rebuild disagrees with upstream visual_modulation_table "
+                                f"(rel_l2={rel_l2:.4g} > {UPSTREAM_TABLE_REL_L2_LIMIT})"
+                            )
+                elif upstream_table is not None:
+                    if upstream_table.shape[-1] % 6:
+                        raise ValueError(f"{table_key} has unexpected shape {tuple(upstream_table.shape)}")
+                    table = upstream_table.view(upstream_table.shape[0], 6, -1).contiguous()
+                    modulation_precision = "bf16-upcast"
+                else:
+                    raise ValueError(
+                        f"block {i}: no visual_modulation weights or visual_modulation_table in any source"
+                    )
                 out[f"visual_transformer_blocks.{i}.modulation_table"] = table
-                del w, b, full, sa_p, _dead_cross, ff_p
+                del upstream_table
 
             out_w_key = "out_layer.modulation.out_layer.weight"
             out_b_key = "out_layer.modulation.out_layer.bias"
-            out_w = reader.get(out_w_key).float()
+            out_src = reader if out_w_key in all_keys else mod_reader
+            out_w = out_src.get(out_w_key).float()
             consumed.add(out_w_key)
             out_b = None
-            if out_b_key in all_keys:
-                out_b = reader.get(out_b_key).float()
+            if out_b_key in all_keys or out_b_key in mod_keys:
+                out_b = (reader if out_b_key in all_keys else mod_reader).get(out_b_key).float()
                 consumed.add(out_b_key)
             out_full = F.linear(activated, out_w, out_b)
             model_dim = out_full.shape[-1] // 2
@@ -255,16 +373,6 @@ def build_folded_bf16_state_dict(
     head_dim = int(out["visual_transformer_blocks.0.self_attention.query_norm.weight"].shape[0])
     patch_size = list(source_cfg.get("patch_size", [1, 2, 2]))
     axes_dims = list(source_cfg.get("axes_dims", [32, 48, 48] if head_dim == 128 else [16, 24, 24]))
-    baked_timesteps = [
-        float(v)
-        for v in source_cfg.get(
-            "baked_timesteps",
-            [
-                0.07, 0.086, 0.1, 0.118, 0.134, 0.15, 0.17, 0.18, 0.1885, 0.207,
-                0.21, 0.2255, 0.244, 0.27, 0.278, 0.3, 0.312, 0.346, 0.38,
-            ],
-        )
-    ]
     out_visual_dim = int(out["out_layer.out_layer.weight"].shape[0]) // (
         patch_size[0] * patch_size[1] * patch_size[2]
     )
@@ -282,6 +390,7 @@ def build_folded_bf16_state_dict(
         "scale_factor": list(source_cfg.get("scale_factor", [1.0, 1.0, 1.0])),
         "fused_qkv": effective_fused_qkv,
         "folded_modulation": True,
+        "modulation_precision": modulation_precision,
         "vae_scaling_factor": 0.3611,
         "vae_shift_factor": 0.0,
     }
@@ -291,6 +400,8 @@ def build_folded_bf16_state_dict(
         "license": "MIT",
         "recipe": RECIPE_VERSION,
     }
+    if mod_keys and modulation_source_ref:
+        metadata["modulation_source"] = modulation_source_ref
     stats = {
         "num_blocks": num_blocks,
         "model_dim": model_dim,
@@ -298,6 +409,10 @@ def build_folded_bf16_state_dict(
         "fused_qkv": effective_fused_qkv,
         "folded_modulation": True,
         "mod_fold_max_diff": mod_fold_max_diff,
+        "modulation_precision": modulation_precision,
+        "upstream_table_rel_l2_max": upstream_table_rel_l2_max,
+        "modulation_rows_matched": modulation_rows_matched,
+        "baked_timesteps": len(baked_timesteps),
         "tensor_count": len(out),
     }
     return out, metadata, stats
@@ -778,6 +893,14 @@ def main() -> None:
     parser.add_argument("--int8-threshold", type=float, default=0.02)
     parser.add_argument("--w4a8-threshold", type=float, default=0.12)
     parser.add_argument("--source-ref", default=SOURCE_REPO_DEFAULT)
+    parser.add_argument(
+        "--modulation-source",
+        type=Path,
+        default=None,
+        help="Directory or file with the first release's FP32 visual_modulation weights + time_embed_table "
+        "(rebuilds exact FP32 tables for the upstream BF16-table release)",
+    )
+    parser.add_argument("--modulation-source-ref", default=MODULATION_SOURCE_REF_DEFAULT)
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
 
@@ -790,11 +913,17 @@ def main() -> None:
     if not args.bf16_output.exists() or args.overwrite:
         t0 = time.perf_counter()
         shards, source_cfg = _discover_source_files(args.source)
+        mod_shards, mod_cfg = (None, None)
+        if args.modulation_source is not None:
+            mod_shards, mod_cfg = _discover_source_files(args.modulation_source)
         tensors, metadata, stats = build_folded_bf16_state_dict(
             shards,
             source_cfg,
             fuse_qkv=not args.no_fuse_qkv,
             source_ref=args.source_ref,
+            modulation_shards=mod_shards,
+            modulation_cfg=mod_cfg,
+            modulation_source_ref=args.modulation_source_ref if mod_shards else None,
         )
         _write_atomic_safetensors(tensors, args.bf16_output, metadata)
         del tensors
@@ -802,6 +931,7 @@ def main() -> None:
         base_sha = sha256_file(args.bf16_output)
         bf16_report = {
             "source_files": {p.name: sha256_file(p) for p in shards},
+            "modulation_source_files": {p.name: sha256_file(p) for p in (mod_shards or [])},
             "recipe": f"{RECIPE_VERSION}-bf16",
             **stats,
             "seconds": round(time.perf_counter() - t0, 2),
@@ -816,6 +946,9 @@ def main() -> None:
                     "mode": "bf16",
                     "size_gb": round(bf16_report["output_bytes"] / (1024**3), 3),
                     "mod_fold_max_diff": stats["mod_fold_max_diff"],
+                    "modulation_precision": stats["modulation_precision"],
+                    "upstream_table_rel_l2_max": stats["upstream_table_rel_l2_max"],
+                    "baked_timesteps": stats["baked_timesteps"],
                     "seconds": bf16_report["seconds"],
                 }
             ),

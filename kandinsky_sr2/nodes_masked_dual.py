@@ -17,7 +17,7 @@ from comfy_api.latest import io
 import comfy.model_management
 import comfy.utils
 
-from .model import DEFAULT_BAKED_TIMESTEPS, VAE_SCALING_FACTOR
+from .model import DEFAULT_BAKED_TIMESTEPS, UPSCALE_FACTORS, VAE_SCALING_FACTOR
 from .tiling import (
     VAE_DECODE_MODES,
     _VAE_DECODE_MODE_ALIASES,
@@ -395,8 +395,8 @@ def upscale_images_masked_dual(
     vae_decode_mode: str = "fast_pixel_blend",
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """Run Masked Dual-Creativity Kandinsky ImageSR 2.0 across a batch [B, H, W, 3]."""
-    if upscale_factor not in (2, 4):
-        raise ValueError(f"upscale_factor must be 2 or 4, got {upscale_factor!r}")
+    if upscale_factor not in UPSCALE_FACTORS:
+        raise ValueError(f"upscale_factor must be one of {UPSCALE_FACTORS}, got {upscale_factor!r}")
 
     vae_decode_mode = _VAE_DECODE_MODE_ALIASES.get(vae_decode_mode, vae_decode_mode)
     if vae_decode_mode not in VAE_DECODE_MODES:
@@ -554,12 +554,19 @@ class KandinskyImageSR2MaskedDualUpscale(io.ComfyNode):
             node_id="KandinskyImageSR2MaskedDualUpscale",
             display_name="Kandinsky ImageSR 2.0 Upscale (Masked Dual)",
             category="image/upscaling",
-            description="Single-encode dual-creativity 1-step SR: applies creativity_protect inside protect_mask and creativity_base elsewhere.",
+            description="Single-encode dual-creativity 1-step SR (x1/x2/x4): applies creativity_protect inside protect_mask and creativity_base elsewhere.",
             inputs=[
                 io.Model.Input("model"),
                 io.Vae.Input("vae"),
                 io.Image.Input("image"),
-                io.Int.Input("upscale_factor", default=4, min=2, max=4, step=2),
+                io.Int.Input(
+                    "upscale_factor",
+                    default=4,
+                    min=1,
+                    max=4,
+                    step=1,
+                    tooltip="1 (native-resolution enhancement), 2 or 4. Other values are rejected.",
+                ),
                 io.Int.Input("creativity_base", default=6, min=0, max=8, step=1),
                 io.Int.Input("creativity_protect", default=2, min=0, max=8, step=1),
                 io.Int.Input("feather_px", default=24, min=0, max=128, step=2),

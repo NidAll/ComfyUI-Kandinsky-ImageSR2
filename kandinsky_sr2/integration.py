@@ -3,7 +3,9 @@
 Follows the zero-core-edit native architecture: zero edits to ComfyUI core and
 zero monkey-patching of ``comfy.model_detection`` or ``comfy.supported_models``.
 Supports single-file pre-folded native checkpoints (BF16, INT8 ConvRot, W4A8)
-as well as raw unconverted single-file checkpoints (auto-folded on load).
+as well as raw unconverted single-file checkpoints (auto-folded on load): both the
+first upstream release (FP32 ``visual_modulation`` linears, 19 timesteps) and the
+current one (BF16 ``visual_modulation_table``, 26 timesteps including x1).
 """
 
 from __future__ import annotations
@@ -29,9 +31,9 @@ import comfy.supported_models_base
 import comfy.utils
 
 from .model import (
-    DEFAULT_BAKED_TIMESTEPS,
     KandinskyImageSR2Transformer,
     VAE_SCALING_FACTOR,
+    baked_timesteps_for_rows,
 )
 
 _POSSIBLE_PREFIXES = ("model.diffusion_model.", "diffusion_model.", "transformer.")
@@ -121,10 +123,12 @@ def _preflight_safetensors_header(path: Path) -> None:
         )
     has_folded = "visual_transformer_blocks.0.modulation_table" in keys
     has_raw_mod = "visual_transformer_blocks.0.visual_modulation.out_layer.weight" in keys
+    has_upstream_table = "visual_transformer_blocks.0.visual_modulation_table" in keys
     if not has_folded:
-        if not has_raw_mod:
+        if not (has_raw_mod or has_upstream_table):
             raise ValueError(
-                f"{path.name} is missing both modulation_table and visual_modulation weights."
+                f"{path.name} is missing modulation_table, visual_modulation_table and "
+                "visual_modulation weights."
             )
         if "time_embed_table" not in keys:
             raise ValueError(
@@ -133,17 +137,20 @@ def _preflight_safetensors_header(path: Path) -> None:
 
 
 def fold_unconverted_modulation_inplace(sd: dict[str, torch.Tensor]) -> bool:
-    """Fold raw FP32 visual_modulation + out_layer.modulation into compact FP32 19-entry tables.
+    """Fold raw upstream modulation into compact FP32 ``modulation_table`` tensors.
 
+    Accepts either FP32 ``visual_modulation`` linears (first upstream release) or the
+    upstream-baked BF16 ``visual_modulation_table`` (current release), upcast to FP32.
     Returns True if folding was performed.
     """
     if "visual_transformer_blocks.0.modulation_table" in sd:
         return False
     has_raw_mod = "visual_transformer_blocks.0.visual_modulation.out_layer.weight" in sd
+    has_upstream_table = "visual_transformer_blocks.0.visual_modulation_table" in sd
     if "time_embed_table" not in sd:
-        if has_raw_mod:
+        if has_raw_mod or has_upstream_table:
             raise ValueError(
-                "Unconverted Kandinsky-ImageSR-2.0 checkpoint has visual_modulation weights "
+                "Unconverted Kandinsky-ImageSR-2.0 checkpoint has visual modulation "
                 "but is missing 'time_embed_table'."
             )
         return False
@@ -152,19 +159,32 @@ def fold_unconverted_modulation_inplace(sd: dict[str, torch.Tensor]) -> bool:
     activated = F.silu(time_embed_table)
     num_blocks = comfy.model_detection.count_blocks(sd.keys(), "visual_transformer_blocks.{}.")
 
+    if has_upstream_table and not has_raw_mod:
+        logging.warning(
+            "KandinskyImageSR2: using the upstream BF16 visual_modulation_table (upcast to FP32); "
+            "the converted native checkpoints carry exact FP32 tables."
+        )
     for i in range(num_blocks):
+        table_key = f"visual_transformer_blocks.{i}.visual_modulation_table"
         w_key = f"visual_transformer_blocks.{i}.visual_modulation.out_layer.weight"
         b_key = f"visual_transformer_blocks.{i}.visual_modulation.out_layer.bias"
-        if w_key not in sd:
-            raise ValueError(f"Unconverted checkpoint missing {w_key}")
-        w = sd.pop(w_key).float()
-        b = sd.pop(b_key).float() if b_key in sd else None
-        full = F.linear(activated, w, b)  # [T, 9 * model_dim]
-        self_attn_params, _unused_cross, ff_params = torch.chunk(full, 3, dim=-1)
-        model_dim = self_attn_params.shape[-1] // 3
-        table = torch.cat((self_attn_params, ff_params), dim=-1).view(-1, 6, model_dim)
+        if w_key in sd:
+            w = sd.pop(w_key).float()
+            b = sd.pop(b_key).float() if b_key in sd else None
+            full = F.linear(activated, w, b)  # [T, 9 * model_dim]
+            self_attn_params, _unused_cross, ff_params = torch.chunk(full, 3, dim=-1)
+            model_dim = self_attn_params.shape[-1] // 3
+            table = torch.cat((self_attn_params, ff_params), dim=-1).view(-1, 6, model_dim)
+            del w, b, full, self_attn_params, _unused_cross, ff_params
+            sd.pop(table_key, None)
+        elif table_key in sd:
+            baked = sd.pop(table_key).float()  # [T, 6 * model_dim] = (self-attn, feed-forward)
+            if baked.shape[0] != time_embed_table.shape[0] or baked.shape[-1] % 6:
+                raise ValueError(f"{table_key} has unexpected shape {tuple(baked.shape)}")
+            table = baked.view(baked.shape[0], 6, baked.shape[-1] // 6)
+        else:
+            raise ValueError(f"Unconverted checkpoint missing {w_key} and {table_key}")
         sd[f"visual_transformer_blocks.{i}.modulation_table"] = table.contiguous()
-        del w, b, full, self_attn_params, _unused_cross, ff_params
 
     out_w_key = "out_layer.modulation.out_layer.weight"
     out_b_key = "out_layer.modulation.out_layer.bias"
@@ -250,9 +270,10 @@ def infer_model_config(
         raise ValueError(f"Unsupported head_dim={head_dim} without axes_dims in checkpoint metadata")
 
     num_timesteps = int(sd["visual_transformer_blocks.0.xattn_bias_table"].shape[0])
-    baked_timesteps = tuple(
-        float(v) for v in header_cfg.get("baked_timesteps", DEFAULT_BAKED_TIMESTEPS)
-    )
+    if "baked_timesteps" in header_cfg:
+        baked_timesteps = tuple(float(v) for v in header_cfg["baked_timesteps"])
+    else:
+        baked_timesteps = baked_timesteps_for_rows(num_timesteps)
     if len(baked_timesteps) != num_timesteps:
         raise ValueError(
             f"baked_timesteps count ({len(baked_timesteps)}) does not match "
@@ -293,7 +314,7 @@ def load_model(
     folded_on_load = fold_unconverted_modulation_inplace(sd)
     if folded_on_load:
         logging.info(
-            "KandinskyImageSR2: folded raw FP32 visual_modulation into compact FP32 tables on load"
+            "KandinskyImageSR2: folded raw upstream visual modulation into compact FP32 tables on load"
         )
         # Newly materialized modulation_table tensors live in host RAM, not on fast_disk.
         fast_disk = False

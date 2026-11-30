@@ -80,7 +80,7 @@ class KandinskyImageSR2Upscale(io.ComfyNode):
             node_id="KandinskyImageSR2Upscale",
             display_name="Kandinsky ImageSR 2.0 Upscale",
             category="image/upscaling",
-            description="Prompt-free 1-step 2x/4x generative super-resolution using Kandinsky-ImageSR-2.0 and the FLUX.1 VAE.",
+            description="Prompt-free 1-step generative super-resolution (4x/2x) or native-resolution enhancement (1x) using Kandinsky-ImageSR-2.0 and the FLUX.1 VAE.",
             inputs=[
                 io.Model.Input(
                     "model",
@@ -96,9 +96,9 @@ class KandinskyImageSR2Upscale(io.ComfyNode):
                 ),
                 io.Combo.Input(
                     "upscale_factor",
-                    options=["4", "2"],
+                    options=["4", "2", "1"],
                     default="4",
-                    tooltip="Target spatial upscale factor (2x or 4x).",
+                    tooltip="Target spatial upscale factor: 4x, 2x, or 1 for native-resolution enhancement (same size, sharper detail).",
                 ),
                 io.Int.Input(
                     "creativity",

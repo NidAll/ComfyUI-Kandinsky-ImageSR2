@@ -167,6 +167,20 @@ def run_tests(device: torch.device) -> None:
     parsed = json.loads(json.dumps(st_b2))
     assert parsed["total_tiles"] == parsed["base_tiles"] + parsed["protect_tiles"] + parsed["mixed_tiles"]
 
+    # 6. x1 native-resolution enhancement keeps the input size and uses the x1 presets.
+    out_x1, st_x1 = upscale_images_masked_dual(
+        patcher, vae, img_b2, upscale_factor=1, protect_mask=mask_b2, creativity_base=6, creativity_protect=2, feather_px=4
+    )
+    assert out_x1.shape == (2, 40, 40, 3)
+    assert torch.isfinite(out_x1).all()
+    assert abs(st_x1["t_base"] - 0.086) < 1e-6 and abs(st_x1["t_protect"] - 0.025) < 1e-6, st_x1
+    try:
+        upscale_images_masked_dual(patcher, vae, img_b2, upscale_factor=3)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("upscale_factor=3 must be rejected")
+
     print(f"test_masked_dual PASSED on {device} (stats={st_b2})")
 
 

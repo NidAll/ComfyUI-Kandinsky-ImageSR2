@@ -1,0 +1,56 @@
+{
+  "1": {
+    "class_type": "KandinskyImageSR2Loader",
+    "inputs": {
+      "model_name": "kandinsky-imagesr-2.0-int8-convrot.safetensors",
+      "compute_dtype": "auto",
+      "fast_gelu_fusion": false,
+      "exact_mode": false
+    }
+  },
+  "2": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "ae.safetensors"
+    }
+  },
+  "3": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "example.png"
+    }
+  },
+  "4": {
+    "class_type": "KandinskyImageSR2Upscale",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "vae": [
+        "2",
+        0
+      ],
+      "image": [
+        "3",
+        0
+      ],
+      "upscale_factor": "1",
+      "creativity": 4,
+      "overlap": 0.25,
+      "tile_batch_size": 1,
+      "one_step_t_override": "auto",
+      "vae_decode_mode": "fast_pixel_blend"
+    }
+  },
+  "5": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "filename_prefix": "kandinsky_sr2_x1",
+      "images": [
+        "4",
+        0
+      ]
+    }
+  }
+}
