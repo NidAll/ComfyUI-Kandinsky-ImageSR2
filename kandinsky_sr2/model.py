@@ -243,6 +243,114 @@ if _TRITON_AVAILABLE:
         tl.store(y_row_ptr, normed.to(res_val.dtype), mask=mask)
 
 
+    @triton.jit
+    def _neighborhood_attn_fwd_kernel(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        o_ptr,
+        stride_qb,
+        stride_qn,
+        stride_qh,
+        stride_kb,
+        stride_kn,
+        stride_kh,
+        stride_vb,
+        stride_vn,
+        stride_vh,
+        stride_ob,
+        stride_on,
+        stride_oh,
+        num_heads,
+        height,
+        width,
+        window,
+        tiles_w,
+        qk_scale,
+        TQH: tl.constexpr,
+        TQW: tl.constexpr,
+        KR: tl.constexpr,
+        KC: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+    ):
+        # One program = a TQH x TQW query patch of one (batch, head). Keys stream in KR x KC
+        # patches over the union of the patch's windows; the shifted-edge window test is the mask.
+        tile = tl.program_id(0)
+        bh = tl.program_id(1)
+        b = bh // num_heads
+        h = bh % num_heads
+        r0 = (tile // tiles_w) * TQH
+        c0 = (tile % tiles_w) * TQW
+        half = window // 2
+
+        offs_m = tl.arange(0, TQH * TQW)
+        qr = r0 + offs_m // TQW
+        qc = c0 + offs_m % TQW
+        q_valid = (qr < height) & (qc < width)
+        win_r = tl.minimum(tl.maximum(qr - half, 0), height - window)
+        win_c = tl.minimum(tl.maximum(qc - half, 0), width - window)
+
+        kr_lo = tl.minimum(tl.maximum(r0 - half, 0), height - window)
+        kr_hi = tl.minimum(tl.maximum(tl.minimum(r0 + TQH, height) - 1 - half, 0), height - window) + window
+        kc_lo = tl.minimum(tl.maximum(c0 - half, 0), width - window)
+        kc_hi = tl.minimum(tl.maximum(tl.minimum(c0 + TQW, width) - 1 - half, 0), width - window) + window
+
+        offs_d = tl.arange(0, HEAD_DIM)
+        q_tok = qr * width + qc
+        q = tl.load(
+            q_ptr + b * stride_qb + h * stride_qh + q_tok[:, None] * stride_qn + offs_d[None, :],
+            mask=q_valid[:, None],
+            other=0.0,
+        )
+
+        m_i = tl.full([TQH * TQW], float("-inf"), tl.float32)
+        l_i = tl.zeros([TQH * TQW], tl.float32)
+        acc = tl.zeros([TQH * TQW, HEAD_DIM], tl.float32)
+
+        offs_n = tl.arange(0, KR * KC)
+        dr = offs_n // KC
+        dc = offs_n % KC
+        for kr0 in range(kr_lo, kr_hi, KR):
+            for kc0 in range(kc_lo, kc_hi, KC):
+                kr = kr0 + dr
+                kc = kc0 + dc
+                k_valid = (kr < kr_hi) & (kc < kc_hi)
+                k_tok = kr * width + kc
+                k = tl.load(
+                    k_ptr + b * stride_kb + h * stride_kh + k_tok[:, None] * stride_kn + offs_d[None, :],
+                    mask=k_valid[:, None],
+                    other=0.0,
+                )
+                s = tl.dot(q, tl.trans(k)) * qk_scale
+                allowed = (
+                    k_valid[None, :]
+                    & (kr[None, :] >= win_r[:, None])
+                    & (kr[None, :] < win_r[:, None] + window)
+                    & (kc[None, :] >= win_c[:, None])
+                    & (kc[None, :] < win_c[:, None] + window)
+                )
+                s = tl.where(allowed, s, float("-inf"))
+                m_new = tl.maximum(m_i, tl.max(s, 1))
+                m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
+                p = tl.exp2(s - m_safe[:, None])
+                alpha = tl.exp2(m_i - m_safe)
+                l_i = l_i * alpha + tl.sum(p, 1)
+                v = tl.load(
+                    v_ptr + b * stride_vb + h * stride_vh + k_tok[:, None] * stride_vn + offs_d[None, :],
+                    mask=k_valid[:, None],
+                    other=0.0,
+                )
+                acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+                m_i = m_new
+
+        acc = acc / tl.where(l_i == 0.0, 1.0, l_i)[:, None]
+        tl.store(
+            o_ptr + b * stride_ob + h * stride_oh + q_tok[:, None] * stride_on + offs_d[None, :],
+            acc.to(o_ptr.dtype.element_ty),
+            mask=q_valid[:, None],
+        )
+
+
 _TRITON_RUNTIME_OK = _TRITON_AVAILABLE
 
 
@@ -489,17 +597,25 @@ def neighborhood_attention(
     *,
     preferred_attention: ComfyAttention | None = None,
     transformer_options: dict | None = None,
+    exact_mode: bool = False,
 ) -> torch.Tensor:
     """Exact 2D neighborhood attention on token-major ``[B, H*W, heads, D]`` Q/K/V.
 
-    Gathers ``16 x 16`` query blocks with the key region covering all their windows, and
-    dispatches each block row through opaque ``optimized_attention`` with an additive mask.
-    Returns ``[B, H*W, heads * D]``.
+    Uses the fused Triton kernel when it applies. Otherwise (``exact_mode``, CPU, no Triton, or a
+    backend chosen for this model) gathers ``16 x 16`` query blocks with the key region covering
+    all their windows, and dispatches each block row through opaque ``optimized_attention`` with
+    an additive mask. Returns ``[B, H*W, heads * D]``.
     """
+    global _TRITON_RUNTIME_OK
     bsz, seq_len, heads, head_dim = q.shape
     height, width = grid_hw
     if seq_len != height * width:
         raise ValueError(f"neighborhood attention grid {grid_hw} does not match {seq_len} tokens")
+    if not exact_mode and _can_use_triton_neighborhood(q, k, v, transformer_options, preferred_attention):
+        try:
+            return _triton_neighborhood_attention(q, k, v, grid_hw, window)
+        except (OSError, RuntimeError):
+            _TRITON_RUNTIME_OK = False
     window = neighborhood_window_size(height, width, window)
     q, k, v = (t.view(bsz, height, width, heads, head_dim) for t in (q, k, v))
     rows_q, rows_k, rows_m = _neighborhood_axis(height, window, q.device)
@@ -536,6 +652,80 @@ def neighborhood_attention(
         )
         y = y.view(bsz, n_col, qb_h, qb_w, heads * head_dim).permute(0, 2, 1, 3, 4)
         out[:, rq, cq] = y.reshape(bsz, qb_h, n_col * qb_w, heads * head_dim)
+    return out.view(bsz, seq_len, heads * head_dim)
+
+
+# Query patch, key patch and launch shape of the fused neighborhood kernel (tuned on SM86 at 128 dims).
+_NA_TRITON_CONFIG = dict(TQH=8, TQW=16, KR=4, KC=16, num_warps=8, num_stages=2)
+
+
+def _can_use_triton_neighborhood(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    transformer_options: dict | None,
+    preferred_attention: ComfyAttention | None,
+) -> bool:
+    """Fused kernel unless Triton is off, the tensors don't fit it, or a backend was chosen for this model."""
+    opts = transformer_options or {}
+    return (
+        _TRITON_RUNTIME_OK
+        and q.is_cuda
+        and not comfy.model_management.in_training
+        and not torch.is_grad_enabled()
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and k.dtype == q.dtype
+        and v.dtype == q.dtype
+        and q.shape[-1] in (64, 128)
+        and q.stride(-1) == 1
+        and k.stride(-1) == 1
+        and v.stride(-1) == 1
+        and "optimized_attention_override" not in opts
+        and getattr(preferred_attention, "function", None) is None
+    )
+
+
+def _triton_neighborhood_attention(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, grid_hw: tuple[int, int], window: int
+) -> torch.Tensor:
+    """Fused 2D neighborhood attention: no gathered key regions and no mask tensors."""
+    bsz, seq_len, heads, head_dim = q.shape
+    height, width = grid_hw
+    window = neighborhood_window_size(height, width, window)
+    cfg = _NA_TRITON_CONFIG
+    out = torch.empty((bsz, seq_len, heads, head_dim), device=q.device, dtype=q.dtype)
+    tiles_w = triton.cdiv(width, cfg["TQW"])
+    _neighborhood_attn_fwd_kernel[(triton.cdiv(height, cfg["TQH"]) * tiles_w, bsz * heads)](
+        q,
+        k,
+        v,
+        out,
+        q.stride(0),
+        q.stride(1),
+        q.stride(2),
+        k.stride(0),
+        k.stride(1),
+        k.stride(2),
+        v.stride(0),
+        v.stride(1),
+        v.stride(2),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        heads,
+        height,
+        width,
+        window,
+        tiles_w,
+        math.log2(math.e) / math.sqrt(head_dim),
+        TQH=cfg["TQH"],
+        TQW=cfg["TQW"],
+        KR=cfg["KR"],
+        KC=cfg["KC"],
+        HEAD_DIM=head_dim,
+        num_warps=cfg["num_warps"],
+        num_stages=cfg["num_stages"],
+    )
     return out.view(bsz, seq_len, heads * head_dim)
 
 
@@ -649,6 +839,7 @@ class KandinskyImageSR2Attention(nn.Module):
                 self.neighborhood_window,
                 preferred_attention=self.comfy_attention,
                 transformer_options=transformer_options,
+                exact_mode=exact_mode,
             )
 
         q_c = AttentionTensorContainer(q.transpose(1, 2))

@@ -36,6 +36,7 @@ git clone https://github.com/NidAll/ComfyUI-Kandinsky-ImageSR2.git
 Flash is a pruned 47-block model. It upscales the **whole image as one latent** with 31×31 neighborhood attention instead of 1024 px DiT tiles, then matches colors to the bicubic input with a wavelet filter, as upstream does. All the speed paths below stay on (INT8 kernels, fused AdaLN, RMS-RoPE and residual epilogues, VBAR prefetch, the accelerated VAE). Differences from the 4B model:
 - `overlap` sets VAE encode tile overlap; the DiT has no tiles. `tile_batch_size` batches whole images of one IMAGE batch.
 - Small images are padded to at least 496 px, so Flash always sees the full neighborhood.
+- On CUDA, neighborhood attention runs in a fused Triton kernel that never builds the key regions or masks. It skips the global attention backend flags (such as `--use-ck-attention`). Pick a backend with **Model Attention Backend** and Flash uses that backend instead, through the masked path. The masked path also runs in `exact_mode`, on CPU, and when Triton is missing.
 - **Masked Dual** doesn't support Flash: it mixes creativities per DiT tile. It raises a clear error.
 - The residual stream stays in BF16 like the 4B path. Upstream Flash keeps it in FP32. On a real image at 4× this moved the corrected latent by 0.5% relative L2, the same order as the noise between BF16 kernel paths.
 

@@ -52,6 +52,19 @@ def tile_positions(length: int, tile: int, stride: int) -> list[int]:
     return positions
 
 
+def even_tile_grid(length: int, max_tile: int, overlap: int) -> tuple[list[int], int]:
+    """Fewest tiles of at most ``max_tile`` with at least ``overlap`` shared, spread evenly.
+
+    Unlike ``tile_positions`` (whose last tile sits flush with the end and can overlap its
+    neighbour by almost a whole tile), the tile length shrinks so every overlap is about equal.
+    """
+    if length <= max_tile:
+        return [0], length
+    count = math.ceil((length - overlap) / (max_tile - overlap))
+    tile = math.ceil((length + (count - 1) * overlap) / count)
+    return [round(i * (length - tile) / (count - 1)) for i in range(count)], tile
+
+
 def pad_to_min_tile(image: torch.Tensor, tile: int, align: int = 1) -> tuple[torch.Tensor, int, int]:
     """Pad NCHW tensor with replicate border to at least ``tile x tile`` and divisible by ``align``."""
     _, _, height, width = image.shape
@@ -425,8 +438,12 @@ def _encoder_view(vae):
         yield encode_stock
         return
 
+    # Fused GroupNorm+SiLU encoder: faster and needs less headroom, so the DiT can stay resident on
+    # small cards. On the tile shapes used here (square 1024 px, Flash 496-1024 px in 16 px steps) its
+    # error against an FP32 encode matches the unfused BF16 encoder's.
+    fused = _has_kitchen_vae_ops()
     with _cuda_ctx(vae.device):
-        _ensure_vae_resident(vae, headroom_bytes=1600 << 20)
+        _ensure_vae_resident(vae, headroom_bytes=(1100 << 20) if fused else (1600 << 20))
         enc_dtype = _resolve_vae_safe_dtype(vae)
     fsm = vae.first_stage_model
     qc = getattr(fsm, "quant_conv", None)
@@ -436,9 +453,9 @@ def _encoder_view(vae):
         raw_latent = fsm.encode(x_in)
         return raw_latent.float().mul_(VAE_SCALING_FACTOR).cpu()
 
-    # Keep fused_norm=False on encoder to avoid strip_down edge drift; preserve module identity for aimdo.
+    # Scoped flags on the original modules preserve module identity for aimdo.
     with _cuda_ctx(vae.device), _scoped_vae_flags(
-        [fsm.encoder], fused_norm=False, cast_weights=True
+        [fsm.encoder], fused_norm=fused, cast_weights=True
     ), _scoped_vae_flags([qc] if qc is not None else [], fused_norm=None, cast_weights=True):
         yield encode_accelerated
 
@@ -595,8 +612,8 @@ def _decode_stitched_latent_single_pass(
 
     ov_h = min(16 if tile_h >= 128 else 12, tile_h // 4)
     ov_w = min(16 if tile_w >= 128 else 12, tile_w // 4)
-    ys = tile_positions(h_lat, tile_h, max(1, tile_h - ov_h))
-    xs = tile_positions(w_lat, tile_w, max(1, tile_w - ov_w))
+    ys, tile_h = even_tile_grid(h_lat, tile_h, ov_h)
+    xs, tile_w = even_tile_grid(w_lat, tile_w, ov_w)
 
     blend_dev = _choose_blend_device(device if decode_view is not None else torch.device("cpu"), out_h * out_w * 3)
     accumulator = torch.zeros((1, out_h, out_w, 3), dtype=torch.float32, device=blend_dev)

@@ -98,6 +98,7 @@ from kandinsky_sr2.tiling import (
     _decoder_view_context,
     _supports_kitchen_fp16_conv3d,
     boundary_aware_window,
+    even_tile_grid,
     pad_to_min_tile,
     resolve_timestep,
     tile_positions,
@@ -514,6 +515,14 @@ class KandinskyImageSR2Contracts(unittest.TestCase):
         self.assertEqual(tile_positions(100, 256, 192), [0])
         self.assertEqual(tile_positions(256, 256, 192), [0])
         self.assertEqual(tile_positions(500, 256, 192), [0, 192, 244])
+        self.assertEqual(even_tile_grid(100, 128, 16), ([0], 100))
+        for length in range(129, 700, 7):
+            for max_tile, overlap in ((96, 12), (128, 16), (256, 16)):
+                starts, tile = even_tile_grid(length, max_tile, overlap)
+                self.assertLessEqual(tile, max_tile)
+                self.assertEqual((starts[0], starts[-1] + tile), (0, length))
+                self.assertTrue(all(overlap <= a + tile - b < tile for a, b in zip(starts, starts[1:])))
+                self.assertLessEqual(len(starts), len(tile_positions(length, max_tile, max_tile - overlap)))
         img = torch.randn(1, 3, 100, 300)
         padded, oh, ow = pad_to_min_tile(img, 256)
         self.assertEqual((oh, ow), (100, 300))
@@ -996,6 +1005,30 @@ class KandinskyImageSR2Contracts(unittest.TestCase):
                 )
                 expected = F.scaled_dot_product_attention(qg[:, i, j].unsqueeze(2), keys, values)
                 torch.testing.assert_close(out[:, i, j], expected.squeeze(2).reshape(2, 16))
+
+    def test_flash_triton_neighborhood_kernel_matches_masked_path(self):
+        if not (USE_CUDA and sr2_model._TRITON_RUNTIME_OK):
+            self.skipTest("Fused neighborhood kernel requires --cuda and Triton")
+        torch.manual_seed(4)
+        with torch.inference_mode():
+            for height, width, heads, head_dim, dtype in (
+                (40, 37, 3, 128, torch.bfloat16),  # partial query and key patches on both axes
+                (17, 70, 2, 64, torch.float16),  # grid shorter than the window: window shrinks to 17
+                (31, 33, 2, 128, torch.float16),
+            ):
+                qkv = torch.randn(2, height * width, 3, heads, head_dim, device="cuda", dtype=dtype)
+                q, k, v = qkv.unbind(2)  # strided views, as the fused QKV projection yields
+                self.assertTrue(sr2_model._can_use_triton_neighborhood(q, k, v, None, None))
+                fused = neighborhood_attention(q, k, v, (height, width), 31)
+                masked = neighborhood_attention(q.float(), k.float(), v.float(), (height, width), 31, exact_mode=True)
+                torch.testing.assert_close(fused.float(), masked, atol=2e-2, rtol=2e-2)
+                rel = (fused.float() - masked).norm() / masked.norm()
+                self.assertLess(rel.item(), 5e-3)
+            q32 = q.float()
+            self.assertFalse(sr2_model._can_use_triton_neighborhood(q32, q32, q32, None, None))
+            self.assertFalse(
+                sr2_model._can_use_triton_neighborhood(q, k, v, {"optimized_attention_override": object()}, None)
+            )
 
     def test_flash_checkpoint_loads_folds_and_upscales_whole_image(self):
         with tempfile.TemporaryDirectory() as tmpdir:
