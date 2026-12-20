@@ -598,7 +598,11 @@ def _decode_stitched_latent_single_pass(
     out_h, out_w = h_lat * 8, w_lat * 8
     device = getattr(vae, "device", torch.device("cpu"))
 
-    tile_h, tile_w = _select_decode_tile_lat(device, h_lat, w_lat)
+    if decode_view is None and getattr(vae, "patcher", None) is not None:
+        # A stock ComfyUI VAE (e.g. TAEF1) sizes its own decode and falls back to tiled decode on OOM.
+        tile_h, tile_w = h_lat, w_lat
+    else:
+        tile_h, tile_w = _select_decode_tile_lat(device, h_lat, w_lat)
     if h_lat <= tile_h and w_lat <= tile_w:
         if decode_view is not None:
             rgb = _decode_latent_patch_view(
@@ -926,9 +930,8 @@ def _decode_flash_images(
             ref = _flash_reference(nchw, upscale_factor)
             height, width = ref.shape[-2:]
             sr = decoded[:, :height, :width, :3].permute(0, 3, 1, 2)
-            fix_dev = _choose_blend_device(
-                device if decode_view is not None else torch.device("cpu"), 4 * sr.numel()
-            )
+            # On the VAE's GPU for any VAE (TAEF1 included) when it fits; CPU otherwise.
+            fix_dev = _choose_blend_device(device, 4 * sr.numel())
             fixed = wavelet_color_fix(sr.to(device=fix_dev), ref.to(device=fix_dev))
             outputs.append(fixed.permute(0, 2, 3, 1).cpu().contiguous())
             del decoded, sr, ref, fixed
