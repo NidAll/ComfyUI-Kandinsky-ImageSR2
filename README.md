@@ -29,6 +29,16 @@ git clone https://github.com/NidAll/ComfyUI-Kandinsky-ImageSR2.git
 
 *(Raw unconverted single-file checkpoints from either upstream release are also supported and are automatically folded on load. The current upstream file stores its modulation tables in BF16; the converted checkpoints above carry them in exact FP32.)*
 
+#### Flash (2B) variant
+
+[kandinskylab/Kandinsky-ImageSR-2.0-Flash-INT8-ConvRot](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-Flash-INT8-ConvRot) (`Kandinsky-ImageSR-2.0-Flash-INT8-ConvRot.safetensors`, ~2.08 GB, MIT) loads with the same nodes: drop it into `models/diffusion_models/` and pick it in the loader. Don't mix Flash and 4B weights.
+
+Flash is a pruned 47-block model. It upscales the **whole image as one latent** with 31×31 neighborhood attention instead of 1024 px DiT tiles, then matches colors to the bicubic input with a wavelet filter, as upstream does. All the speed paths below stay on (INT8 kernels, fused AdaLN, RMS-RoPE and residual epilogues, VBAR prefetch, the accelerated VAE). Differences from the 4B model:
+- `overlap` sets VAE encode tile overlap; the DiT has no tiles. `tile_batch_size` batches whole images of one IMAGE batch.
+- Small images are padded to at least 496 px, so Flash always sees the full neighborhood.
+- **Masked Dual** doesn't support Flash: it mixes creativities per DiT tile. It raises a clear error.
+- The residual stream stays in BF16 like the 4B path. Upstream Flash keeps it in FP32. On a real image at 4× this moved the corrected latent by 0.5% relative L2, the same order as the noise between BF16 kernel paths.
+
 > **1× mode needs the 26-timestep checkpoints** (upstream x1 release, Nov 2026). Checkpoints downloaded before that bake only 19 timesteps: they still run 2×/4× unchanged and 1× at creativity `5–8`, and report a clear error for 1× creativity `0–4`. Re-download your variant to get the full 1× range.
 
 ### 3. Run a Workflow
@@ -66,7 +76,7 @@ Loads the upscaler checkpoint into ComfyUI's native memory manager.
 
 ### Node 2: `Kandinsky ImageSR 2.0 Upscale` *(category: `image/upscaling`)*
 
-Encodes the input image, runs the 1-step upscaler across tiles, and decodes the high-resolution result.
+Encodes the input image, runs the 1-step upscaler across tiles (or over the whole image with Flash), and decodes the high-resolution result.
 
 | Setting | Default | What it does & when to change it |
 | --- | --- | --- |

@@ -96,6 +96,15 @@ VAE_SCALING_FACTOR: float = 0.3611
 LAYERNORM_EPS: float = 1e-5
 RMSNORM_EPS: float = float(torch.finfo(torch.float32).eps)
 
+# Flash (pruned 47-block 2B): the bridge projection runs before this block, attention is a
+# 2D neighborhood of this many patches, and queries are gathered in square blocks of this side.
+FLASH_BRIDGE_INDEX: int = 35
+FLASH_NEIGHBORHOOD_WINDOW: int = 31
+_NEIGHBORHOOD_QUERY_BLOCK: int = 16
+
+# Feed-forward runs in token chunks past this length so whole-image Flash latents stay bounded.
+FF_TOKEN_CHUNK: int = 32768
+
 
 def _get_ck():
     if not getattr(comfy.quant_ops, "_CK_AVAILABLE", False):
@@ -437,6 +446,99 @@ def _select_table_row(table: torch.Tensor, idx_scalar: int, device: torch.device
     return table[idx_scalar].to(device=device, non_blocking=device.type == "cuda")
 
 
+def neighborhood_window_size(height: int, width: int, window: int = FLASH_NEIGHBORHOOD_WINDOW) -> int:
+    """Largest odd window not above ``window`` that fits the patch grid (upstream Flash rule)."""
+    size = min(window, height, width)
+    return size - (1 - size % 2)
+
+
+def _neighborhood_axis(
+    length: int, window: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Query blocks, covering key regions and membership masks along one grid axis.
+
+    Each query ``i`` attends keys ``[a, a + window)`` with ``a = clamp(i - window // 2, 0, length - window)``
+    (NATTEN shifted-edge neighborhoods). Returns ``(query_idx [R, qb], key_idx [R, kr], mask [R, qb, kr])``.
+    """
+    block = min(_NEIGHBORHOOD_QUERY_BLOCK, length)
+    region = min(length, block + window - 1)
+    starts = list(range(0, length - block, block)) + [length - block]
+    query_idx, key_idx, masks = [], [], []
+    for start in starts:
+        queries = torch.arange(start, start + block)
+        window_start = (queries - window // 2).clamp(0, length - window)
+        key_start = min(max(start - window // 2, 0), length - region)
+        keys = torch.arange(key_start, key_start + region)
+        delta = keys[None, :] - window_start[:, None]
+        query_idx.append(queries)
+        key_idx.append(keys)
+        masks.append((delta >= 0) & (delta < window))
+    return (
+        torch.stack(query_idx).to(device),
+        torch.stack(key_idx).to(device),
+        torch.stack(masks).to(device),
+    )
+
+
+def neighborhood_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    grid_hw: tuple[int, int],
+    window: int,
+    *,
+    preferred_attention: ComfyAttention | None = None,
+    transformer_options: dict | None = None,
+) -> torch.Tensor:
+    """Exact 2D neighborhood attention on token-major ``[B, H*W, heads, D]`` Q/K/V.
+
+    Gathers ``16 x 16`` query blocks with the key region covering all their windows, and
+    dispatches each block row through opaque ``optimized_attention`` with an additive mask.
+    Returns ``[B, H*W, heads * D]``.
+    """
+    bsz, seq_len, heads, head_dim = q.shape
+    height, width = grid_hw
+    if seq_len != height * width:
+        raise ValueError(f"neighborhood attention grid {grid_hw} does not match {seq_len} tokens")
+    window = neighborhood_window_size(height, width, window)
+    q, k, v = (t.view(bsz, height, width, heads, head_dim) for t in (q, k, v))
+    rows_q, rows_k, rows_m = _neighborhood_axis(height, window, q.device)
+    cols_q, cols_k, cols_m = _neighborhood_axis(width, window, q.device)
+    n_col = cols_q.shape[0]
+    qb_h, kr_h = rows_q.shape[1], rows_k.shape[1]
+    qb_w, kr_w = cols_q.shape[1], cols_k.shape[1]
+    cq = cols_q.reshape(1, -1)
+    ck = cols_k.reshape(1, -1)
+    out = q.new_empty(bsz, height, width, heads * head_dim)
+    opts = transformer_options or {}
+
+    def blocks(t: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
+        # [B, rows, C * cols, heads, D] -> [B * C, heads, rows * cols, D]
+        t = t.view(bsz, rows, n_col, cols, heads, head_dim).permute(0, 2, 4, 1, 3, 5)
+        return t.reshape(bsz * n_col, heads, rows * cols, head_dim)
+
+    for r in range(rows_q.shape[0]):
+        rq = rows_q[r].view(-1, 1)
+        rk = rows_k[r].view(-1, 1)
+        allowed = rows_m[r][None, :, None, :, None] & cols_m[:, None, :, None, :]
+        bias = torch.zeros(allowed.shape, device=q.device, dtype=q.dtype)
+        bias.masked_fill_(~allowed, float("-inf"))
+        bias = bias.view(1, n_col, 1, qb_h * qb_w, kr_h * kr_w).expand(bsz, -1, -1, -1, -1)
+        y = optimized_attention(
+            AttentionTensorContainer(blocks(q[:, rq, cq], qb_h, qb_w)),
+            AttentionTensorContainer(blocks(k[:, rk, ck], kr_h, kr_w)),
+            AttentionTensorContainer(blocks(v[:, rk, ck], kr_h, kr_w)),
+            heads=heads,
+            mask=bias.reshape(bsz * n_col, 1, qb_h * qb_w, kr_h * kr_w),
+            preferred_attention=preferred_attention,
+            skip_reshape=True,
+            transformer_options=opts,
+        )
+        y = y.view(bsz, n_col, qb_h, qb_w, heads * head_dim).permute(0, 2, 1, 3, 4)
+        out[:, rq, cq] = y.reshape(bsz, qb_h, n_col * qb_w, heads * head_dim)
+    return out.view(bsz, seq_len, heads * head_dim)
+
+
 class VisualEmbeddings(nn.Module):
     def __init__(
         self,
@@ -476,35 +578,40 @@ class KandinskyImageSR2Attention(nn.Module):
         num_channels: int,
         head_dim: int,
         fused_qkv: bool = True,
+        num_heads: int | None = None,
+        neighborhood_window: int | None = None,
         dtype=None,
         device=None,
         operations=None,
     ) -> None:
         super().__init__()
         self.comfy_attention = ComfyAttention()
-        self.num_heads = num_channels // head_dim
+        # Flash prunes heads per block, so the attention width can differ from the model width.
+        self.num_heads = int(num_heads) if num_heads is not None else num_channels // head_dim
         self.head_dim = head_dim
         self.fused_qkv = fused_qkv
+        self.neighborhood_window = neighborhood_window
+        inner = self.num_heads * head_dim
 
         if fused_qkv:
             self.to_qkv = operations.Linear(
-                num_channels, num_channels * 3, bias=True, device=device, dtype=dtype
+                num_channels, inner * 3, bias=True, device=device, dtype=dtype
             )
         else:
             self.to_query = operations.Linear(
-                num_channels, num_channels, bias=True, device=device, dtype=dtype
+                num_channels, inner, bias=True, device=device, dtype=dtype
             )
             self.to_key = operations.Linear(
-                num_channels, num_channels, bias=True, device=device, dtype=dtype
+                num_channels, inner, bias=True, device=device, dtype=dtype
             )
             self.to_value = operations.Linear(
-                num_channels, num_channels, bias=True, device=device, dtype=dtype
+                num_channels, inner, bias=True, device=device, dtype=dtype
             )
 
         self.query_norm = operations.RMSNorm(head_dim, eps=RMSNORM_EPS, device=device, dtype=dtype)
         self.key_norm = operations.RMSNorm(head_dim, eps=RMSNORM_EPS, device=device, dtype=dtype)
         self.out_layer = operations.Linear(
-            num_channels, num_channels, bias=True, device=device, dtype=dtype
+            inner, num_channels, bias=True, device=device, dtype=dtype
         )
 
     def compute_attention_out(
@@ -514,6 +621,7 @@ class KandinskyImageSR2Attention(nn.Module):
         *,
         exact_mode: bool = False,
         transformer_options: dict | None = None,
+        grid_hw: tuple[int, int] | None = None,
     ) -> torch.Tensor:
         bsz, seq_len, _ = x.shape
         if self.fused_qkv:
@@ -529,6 +637,19 @@ class KandinskyImageSR2Attention(nn.Module):
         q, k = _apply_qk_norm_rope(
             q, k, freqs_cis, self.query_norm, self.key_norm, exact_mode=exact_mode
         )
+
+        if self.neighborhood_window is not None:
+            if grid_hw is None:
+                raise ValueError("neighborhood attention needs the patch grid size (grid_hw)")
+            return neighborhood_attention(
+                q,
+                k,
+                v,
+                grid_hw,
+                self.neighborhood_window,
+                preferred_attention=self.comfy_attention,
+                transformer_options=transformer_options,
+            )
 
         q_c = AttentionTensorContainer(q.transpose(1, 2))
         k_c = AttentionTensorContainer(k.transpose(1, 2))
@@ -552,9 +673,10 @@ class KandinskyImageSR2Attention(nn.Module):
         *,
         exact_mode: bool = False,
         transformer_options: dict | None = None,
+        grid_hw: tuple[int, int] | None = None,
     ) -> torch.Tensor:
         attn_out = self.compute_attention_out(
-            x, freqs_cis, exact_mode=exact_mode, transformer_options=transformer_options
+            x, freqs_cis, exact_mode=exact_mode, transformer_options=transformer_options, grid_hw=grid_hw
         )
         if not exact_mode and residual_scale.ndim == 1 and _linear_supports_fused_residual(self.out_layer, attn_out):
             return comfy.ops.linear_input_act(
@@ -629,6 +751,8 @@ class KandinskyImageSR2Block(nn.Module):
         head_dim: int,
         num_timesteps: int,
         fused_qkv: bool = True,
+        num_heads: int | None = None,
+        neighborhood_window: int | None = None,
         dtype=None,
         device=None,
         operations=None,
@@ -638,6 +762,8 @@ class KandinskyImageSR2Block(nn.Module):
             model_dim,
             head_dim,
             fused_qkv=fused_qkv,
+            num_heads=num_heads,
+            neighborhood_window=neighborhood_window,
             device=device,
             dtype=dtype,
             operations=operations,
@@ -656,6 +782,34 @@ class KandinskyImageSR2Block(nn.Module):
             torch.empty(num_timesteps, model_dim, device=device, dtype=torch.float32),
         )
 
+    def _feed_forward(
+        self,
+        ff_in: torch.Tensor,
+        residual: torch.Tensor,
+        residual_scale: torch.Tensor,
+        *,
+        fast_gelu: bool,
+        exact_mode: bool,
+    ) -> torch.Tensor:
+        """Feed-forward with gated residual, in token chunks once a whole-image sequence gets long."""
+        seq_len = ff_in.shape[1]
+        if seq_len <= FF_TOKEN_CHUNK:
+            return self.feed_forward(
+                ff_in, residual=residual, residual_scale=residual_scale, fast_gelu=fast_gelu, exact_mode=exact_mode
+            )
+        per_token_scale = residual_scale.ndim == 3 and residual_scale.shape[1] == seq_len
+        for start in range(0, seq_len, FF_TOKEN_CHUNK):
+            end = min(start + FF_TOKEN_CHUNK, seq_len)
+            scale = residual_scale[:, start:end] if per_token_scale else residual_scale
+            residual[:, start:end] = self.feed_forward(
+                ff_in[:, start:end],
+                residual=residual[:, start:end],
+                residual_scale=scale,
+                fast_gelu=fast_gelu,
+                exact_mode=exact_mode,
+            )
+        return residual
+
     def forward(
         self,
         visual_embed: torch.Tensor,
@@ -667,6 +821,7 @@ class KandinskyImageSR2Block(nn.Module):
         fast_gelu: bool = False,
         exact_mode: bool = False,
         transformer_options: dict | None = None,
+        grid_hw: tuple[int, int] | None = None,
     ) -> torch.Tensor:
         dtype = visual_embed.dtype
         dev = visual_embed.device
@@ -696,13 +851,14 @@ class KandinskyImageSR2Block(nn.Module):
                     residual_scale=sa_gate.to(dtype=dtype).contiguous(),
                     exact_mode=False,
                     transformer_options=transformer_options,
+                    grid_hw=grid_hw,
                 )
                 visual_embed, ff_in = _add_bias_and_adaln(
                     visual_embed, baked_bias, ff_scale, ff_shift, exact_mode=False
                 )
             elif not exact_mode and _can_use_triton_adaln(visual_embed):
                 attn_out = self.self_attention.compute_attention_out(
-                    sa_in, freqs_cis, exact_mode=False, transformer_options=transformer_options
+                    sa_in, freqs_cis, exact_mode=False, transformer_options=transformer_options, grid_hw=grid_hw
                 )
                 sa_out = self.self_attention.out_layer(attn_out)
                 visual_embed, ff_in = _gated_residual_bias_and_adaln(
@@ -716,6 +872,7 @@ class KandinskyImageSR2Block(nn.Module):
                     residual_scale=sa_gate.to(dtype=dtype).contiguous(),
                     exact_mode=exact_mode,
                     transformer_options=transformer_options,
+                    grid_hw=grid_hw,
                 )
                 visual_embed = (visual_embed.float() + baked_bias.view(1, 1, -1)).to(dtype=dtype)
                 ff_in = _apply_adaln(
@@ -725,10 +882,10 @@ class KandinskyImageSR2Block(nn.Module):
                     exact_mode=exact_mode,
                 )
 
-            return self.feed_forward(
+            return self._feed_forward(
                 ff_in,
-                residual=visual_embed,
-                residual_scale=ff_gate.to(dtype=dtype).contiguous(),
+                visual_embed,
+                ff_gate.to(dtype=dtype).contiguous(),
                 fast_gelu=fast_gelu,
                 exact_mode=exact_mode,
             )
@@ -749,15 +906,16 @@ class KandinskyImageSR2Block(nn.Module):
             residual_scale=sa_gate.to(dtype=dtype).unsqueeze(1),
             exact_mode=exact_mode,
             transformer_options=transformer_options,
+            grid_hw=grid_hw,
         )
         visual_embed = (visual_embed.float() + baked_bias).to(dtype=dtype)
         ff_in = _apply_adaln(
             visual_embed, ff_scale.unsqueeze(1), ff_shift.unsqueeze(1), exact_mode=exact_mode
         )
-        return self.feed_forward(
+        return self._feed_forward(
             ff_in,
-            residual=visual_embed,
-            residual_scale=ff_gate.to(dtype=dtype).unsqueeze(1),
+            visual_embed,
+            ff_gate.to(dtype=dtype).unsqueeze(1),
             fast_gelu=fast_gelu,
             exact_mode=exact_mode,
         )
@@ -849,6 +1007,7 @@ class KandinskyImageSR2Transformer(nn.Module):
         fused_qkv: bool = True,
         fast_gelu_fusion: bool = False,
         exact_mode: bool = False,
+        flash_layout: Sequence[Sequence[int]] | None = None,
         dtype=None,
         device=None,
         operations=None,
@@ -870,6 +1029,23 @@ class KandinskyImageSR2Transformer(nn.Module):
         self.fast_gelu_fusion = bool(fast_gelu_fusion)
         self.exact_mode = bool(exact_mode)
         self.dtype = dtype
+        # Flash: per-block (heads, ff_dim), a bridge projection and 2D neighborhood attention.
+        self.flash_layout = (
+            tuple((int(heads), int(width)) for heads, width in flash_layout) if flash_layout is not None else None
+        )
+        if self.flash_layout is not None and (
+            len(self.flash_layout) != self.num_visual_blocks or self.num_visual_blocks <= FLASH_BRIDGE_INDEX
+        ):
+            raise ValueError(
+                f"Flash layout has {len(self.flash_layout)} entries for {self.num_visual_blocks} blocks "
+                f"(needs one per block and more than {FLASH_BRIDGE_INDEX} blocks)"
+            )
+        if self.flash_layout is not None:
+            block_shapes = self.flash_layout
+            window = FLASH_NEIGHBORHOOD_WINDOW
+        else:
+            block_shapes = ((self.model_dim // self.head_dim, self.ff_dim),) * self.num_visual_blocks
+            window = None
 
         num_t = len(self.baked_timesteps)
         self.visual_embeddings = VisualEmbeddings(
@@ -884,17 +1060,29 @@ class KandinskyImageSR2Transformer(nn.Module):
             [
                 KandinskyImageSR2Block(
                     self.model_dim,
-                    self.ff_dim,
+                    block_ff_dim,
                     self.head_dim,
                     num_t,
                     fused_qkv=self.fused_qkv,
+                    num_heads=block_heads,
+                    neighborhood_window=window,
                     device=device,
                     dtype=dtype,
                     operations=operations,
                 )
-                for _ in range(self.num_visual_blocks)
+                for block_heads, block_ff_dim in block_shapes
             ]
         )
+        if self.flash_layout is not None:
+            self.bridge = operations.Linear(
+                self.model_dim, self.model_dim, bias=False, device=device, dtype=dtype
+            )
+            self.register_buffer(
+                "bridge_bias", torch.empty(self.model_dim, device=device, dtype=torch.float32)
+            )
+        else:
+            self.bridge = None
+            self.bridge_bias = None
         self.out_layer = OutLayer(
             self.model_dim,
             self.out_visual_dim,
@@ -930,6 +1118,12 @@ class KandinskyImageSR2Transformer(nn.Module):
             t_val = raw / 1000.0 if raw > 1.0 else raw
             indices.append(self.resolve_timestep_index(t_val))
         return torch.tensor(indices, device=timestep.device, dtype=torch.long)
+
+    def _apply_bridge(self, visual_embed: torch.Tensor) -> torch.Tensor:
+        """Flash residual bridge before block 35: ``x + bridge(x) + bridge_bias`` in FP32."""
+        bias = self.bridge_bias.to(device=visual_embed.device)
+        out = visual_embed.float() + self.bridge(visual_embed).float() + bias
+        return out.to(dtype=visual_embed.dtype)
 
     def _forward(
         self,
@@ -970,6 +1164,12 @@ class KandinskyImageSR2Transformer(nn.Module):
                 device=x.device,
             )
 
+        grid_hw = None
+        if self.flash_layout is not None:
+            if visual_shape[1] != 1:
+                raise ValueError("Kandinsky-ImageSR-2.0 Flash neighborhood attention needs a single frame")
+            grid_hw = (visual_shape[2], visual_shape[3])
+
         exact_mode = bool(opts.get("exact_mode", self.exact_mode))
         fast_gelu = False if exact_mode else bool(opts.get("fast_gelu_fusion", self.fast_gelu_fusion))
         opts["total_blocks"] = self.num_visual_blocks
@@ -993,6 +1193,8 @@ class KandinskyImageSR2Transformer(nn.Module):
                     _model_prefetch.prefetch_queue_pop(
                         prefetch_queue, x.device, block, visual_embed.dtype
                     )
+                if self.bridge is not None and i == FLASH_BRIDGE_INDEX:
+                    visual_embed = self._apply_bridge(visual_embed)
                 visual_embed = block(
                     visual_embed,
                     freqs_cis,
@@ -1002,6 +1204,7 @@ class KandinskyImageSR2Transformer(nn.Module):
                     fast_gelu=fast_gelu,
                     exact_mode=exact_mode,
                     transformer_options=opts,
+                    grid_hw=grid_hw,
                 )
 
             if prefetch_queue is not None:

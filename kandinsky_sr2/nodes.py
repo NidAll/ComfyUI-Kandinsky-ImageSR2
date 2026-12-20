@@ -26,7 +26,7 @@ class KandinskyImageSR2Loader(io.ComfyNode):
             node_id="KandinskyImageSR2Loader",
             display_name="Kandinsky ImageSR 2.0 Model",
             category="loaders",
-            description="Load a Kandinsky-ImageSR-2.0 single-file checkpoint (BF16, INT8 ConvRot, W4A8, or unconverted).",
+            description="Load a Kandinsky-ImageSR-2.0 single-file checkpoint: 4B (BF16, INT8 ConvRot, W4A8, or unconverted) or Flash 2B.",
             inputs=[
                 io.Combo.Input(
                     "model_name",

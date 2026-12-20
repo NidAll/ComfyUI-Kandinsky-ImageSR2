@@ -5,7 +5,9 @@ zero monkey-patching of ``comfy.model_detection`` or ``comfy.supported_models``.
 Supports single-file pre-folded native checkpoints (BF16, INT8 ConvRot, W4A8)
 as well as raw unconverted single-file checkpoints (auto-folded on load): both the
 first upstream release (FP32 ``visual_modulation`` linears, 19 timesteps) and the
-current one (BF16 ``visual_modulation_table``, 26 timesteps including x1).
+current one (BF16 ``visual_modulation_table``, 26 timesteps including x1). The pruned
+47-block Flash checkpoints (``bridge``, per-block heads/FF widths, ``qkv`` naming) load
+through the same path.
 """
 
 from __future__ import annotations
@@ -37,6 +39,8 @@ from .model import (
 )
 
 _POSSIBLE_PREFIXES = ("model.diffusion_model.", "diffusion_model.", "transformer.")
+
+_HEADER_CONFIG_KEYS = ("kandinsky_imagesr2_config", "kandinsky-imagesr.transformer_config", "config")
 
 _REQUIRED_CORE_KEYS = (
     "visual_embeddings.in_layer.weight",
@@ -109,6 +113,14 @@ def _strip_prefix(sd: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     return sd
 
 
+def normalize_flash_keys_inplace(sd: dict[str, torch.Tensor]) -> bool:
+    """Rename upstream Flash ``self_attention.qkv.*`` tensors to the native ``to_qkv.*`` names."""
+    renames = [k for k in sd if ".self_attention.qkv." in k]
+    for key in renames:
+        sd[key.replace(".self_attention.qkv.", ".self_attention.to_qkv.")] = sd.pop(key)
+    return bool(renames)
+
+
 def _preflight_safetensors_header(path: Path) -> None:
     """Validate checkpoint keys from the safetensors JSON header before reading gigabytes into RAM."""
     if path.suffix.lower() != ".safetensors":
@@ -159,7 +171,8 @@ def fold_unconverted_modulation_inplace(sd: dict[str, torch.Tensor]) -> bool:
     activated = F.silu(time_embed_table)
     num_blocks = comfy.model_detection.count_blocks(sd.keys(), "visual_transformer_blocks.{}.")
 
-    if has_upstream_table and not has_raw_mod:
+    # Flash ships only BF16 tables upstream, so there is no exact FP32 source to point to.
+    if has_upstream_table and not has_raw_mod and "bridge.weight" not in sd:
         logging.warning(
             "KandinskyImageSR2: using the upstream BF16 visual_modulation_table (upcast to FP32); "
             "the converted native checkpoints carry exact FP32 tables."
@@ -233,7 +246,7 @@ def infer_model_config(
 
     header_cfg: dict[str, Any] = {}
     if metadata:
-        for key in ("kandinsky_imagesr2_config", "config"):
+        for key in _HEADER_CONFIG_KEYS:
             if key in metadata:
                 try:
                     parsed = json.loads(metadata[key])
@@ -253,6 +266,20 @@ def infer_model_config(
     fused_qkv = "visual_transformer_blocks.0.self_attention.to_qkv.weight" in sd
     if not fused_qkv and "visual_transformer_blocks.0.self_attention.to_query.weight" not in sd:
         raise ValueError("Checkpoint missing both to_qkv.weight and to_query.weight in block 0")
+
+    flash_layout = None
+    if "bridge.weight" in sd:
+        layout = []
+        for i in range(num_visual_blocks):
+            qkv_rows = int(sd[f"visual_transformer_blocks.{i}.self_attention.to_qkv.weight"].shape[0])
+            if not fused_qkv or qkv_rows % (3 * head_dim):
+                raise ValueError(f"Flash block {i} has an unexpected fused QKV width {qkv_rows}")
+            width = int(sd[f"visual_transformer_blocks.{i}.feed_forward.in_layer.weight"].shape[0])
+            layout.append((qkv_rows // (3 * head_dim), width))
+        flash_layout = tuple(layout)
+        declared = header_cfg.get("flash_layout")
+        if declared is not None and tuple(tuple(int(v) for v in entry) for entry in declared) != flash_layout:
+            raise ValueError("Flash checkpoint tensor shapes disagree with its flash_layout metadata")
 
     patch_size = tuple(int(v) for v in header_cfg.get("patch_size", (1, 2, 2)))
     out_visual_dim = int(sd["out_layer.out_layer.weight"].shape[0]) // (
@@ -294,6 +321,7 @@ def infer_model_config(
         "fused_qkv": fused_qkv,
         "fast_gelu_fusion": bool(fast_gelu_fusion),
         "exact_mode": bool(exact_mode),
+        "flash_layout": flash_layout,
     }
 
 
@@ -310,6 +338,7 @@ def load_model(
     sd, metadata = comfy.utils.load_torch_file(str(ckpt_path), return_metadata=True)
     sd = _strip_prefix(sd)
     fast_disk = comfy.storage.state_dict_fast_disk(sd)
+    normalize_flash_keys_inplace(sd)
 
     folded_on_load = fold_unconverted_modulation_inplace(sd)
     if folded_on_load:

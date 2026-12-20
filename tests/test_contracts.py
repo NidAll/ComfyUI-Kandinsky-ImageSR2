@@ -79,15 +79,20 @@ from kandinsky_sr2.integration import (
     KandinskyImageSR2Model,
     load_model,
 )
+import kandinsky_sr2.model as sr2_model
 from kandinsky_sr2.model import (
     DEFAULT_BAKED_TIMESTEPS,
+    FLASH_BRIDGE_INDEX,
     LEGACY_BAKED_TIMESTEPS,
     KandinskyImageSR2Transformer,
     VAE_SCALING_FACTOR,
     _add_bias_and_adaln,
     _gated_residual_bias_and_adaln,
     build_rope_3d,
+    neighborhood_attention,
+    neighborhood_window_size,
 )
+from kandinsky_sr2.nodes_masked_dual import upscale_images_masked_dual
 from kandinsky_sr2.tiling import (
     VAE_DECODE_MODES,
     _decoder_view_context,
@@ -156,6 +161,60 @@ def _make_synthetic_folded_bf16_checkpoint(
     if not with_metadata:
         cfg = {"baked_latent_size": baked_latent_size}
     save_file(sd, str(path), metadata={"kandinsky_imagesr2_config": json.dumps(cfg)})
+
+
+def _make_synthetic_upstream_flash_checkpoint(
+    path: Path,
+    *,
+    model_dim: int = 256,
+    layout_metadata: list[list[int]] | None = None,
+) -> list[list[int]]:
+    """Tiny 47-block Flash checkpoint in upstream naming (qkv, BF16 tables, bridge, time_embed_table)."""
+    torch.manual_seed(11)
+    head_dim, time_dim, num_blocks = 128, 32, 47
+    nt = len(DEFAULT_BAKED_TIMESTEPS)
+    layout = [[1 + (i % 2), 256 * (1 + i % 3)] for i in range(num_blocks)]
+    sd: dict[str, torch.Tensor] = {
+        "visual_embeddings.in_layer.weight": (torch.randn(model_dim, 64) * 0.02).to(torch.bfloat16),
+        "visual_embeddings.in_layer.bias": torch.zeros(model_dim, dtype=torch.bfloat16),
+        "out_layer.modulation.out_layer.weight": torch.randn(2 * model_dim, time_dim) * 0.02,
+        "out_layer.modulation.out_layer.bias": torch.zeros(2 * model_dim),
+        "out_layer.out_layer.weight": (torch.randn(64, model_dim) * 0.02).to(torch.bfloat16),
+        "out_layer.out_layer.bias": torch.zeros(64, dtype=torch.bfloat16),
+        "time_embed_table": torch.randn(nt, time_dim),
+        "bridge.weight": (torch.randn(model_dim, model_dim) * 0.02).to(torch.bfloat16),
+        "bridge_bias": torch.randn(model_dim) * 0.01,
+    }
+    for i, (heads, width) in enumerate(layout):
+        p = f"visual_transformer_blocks.{i}."
+        inner = heads * head_dim
+        sd[p + "self_attention.qkv.weight"] = (torch.randn(3 * inner, model_dim) * 0.02).to(torch.bfloat16)
+        sd[p + "self_attention.qkv.bias"] = torch.zeros(3 * inner, dtype=torch.bfloat16)
+        sd[p + "self_attention.query_norm.weight"] = torch.ones(head_dim)
+        sd[p + "self_attention.key_norm.weight"] = torch.ones(head_dim)
+        sd[p + "self_attention.out_layer.weight"] = (torch.randn(model_dim, inner) * 0.02).to(torch.bfloat16)
+        sd[p + "self_attention.out_layer.bias"] = torch.zeros(model_dim, dtype=torch.bfloat16)
+        sd[p + "feed_forward.in_layer.weight"] = (torch.randn(width, model_dim) * 0.02).to(torch.bfloat16)
+        sd[p + "feed_forward.out_layer.weight"] = (torch.randn(model_dim, width) * 0.02).to(torch.bfloat16)
+        sd[p + "visual_modulation_table"] = (torch.randn(nt, 6 * model_dim) * 0.05).to(torch.bfloat16)
+        sd[p + "xattn_bias_table"] = torch.randn(nt, model_dim) * 0.02
+    cfg = {
+        "attention_type": "regular",
+        "axes_dims": [32, 48, 48],
+        "baked_latent_size": 128,
+        "baked_timesteps": list(DEFAULT_BAKED_TIMESTEPS),
+        "baked_visual_modulation": True,
+        "flash_layout": layout if layout_metadata is None else layout_metadata,
+        "in_visual_dim": 16,
+        "model_dim": model_dim,
+        "num_visual_blocks": num_blocks,
+        "out_visual_dim": 16,
+        "patch_size": [1, 2, 2],
+        "time_dim": time_dim,
+        "visual_cond": False,
+    }
+    save_file(sd, str(path), metadata={"kandinsky-imagesr.transformer_config": json.dumps(cfg)})
+    return layout
 
 
 class _FakeVAE:
@@ -921,6 +980,68 @@ class KandinskyImageSR2Contracts(unittest.TestCase):
                     out = dit(x_in, torch.tensor([t_idx], dtype=torch.long)).float()
                 cos = F.cosine_similarity(ref_out.flatten(), out.flatten(), dim=0).item()
                 self.assertGreater(cos, 0.999, f"{label}: cosine {cos:.6f}")
+
+    def test_flash_neighborhood_attention_matches_brute_force(self):
+        torch.manual_seed(3)
+        for height, width, window in ((18, 19, 5), (9, 40, 31), (33, 34, 31)):
+            q, k, v = torch.randn(3, 2, height * width, 2, 8).unbind(0)
+            out = neighborhood_attention(q, k, v, (height, width), window).view(2, height, width, 16)
+            size = neighborhood_window_size(height, width, window)
+            qg, kg, vg = (t.view(2, height, width, 2, 8) for t in (q, k, v))
+            for i, j in ((0, 0), (height - 1, width - 1), (height // 2, 1), (1, width // 2), (height - 2, width - 3)):
+                a = max(0, min(i - size // 2, height - size))
+                b = max(0, min(j - size // 2, width - size))
+                keys, values = (
+                    t[:, a : a + size, b : b + size].reshape(2, -1, 2, 8).transpose(1, 2) for t in (kg, vg)
+                )
+                expected = F.scaled_dot_product_attention(qg[:, i, j].unsqueeze(2), keys, values)
+                torch.testing.assert_close(out[:, i, j], expected.squeeze(2).reshape(2, 16))
+
+    def test_flash_checkpoint_loads_folds_and_upscales_whole_image(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt = Path(tmpdir) / "flash.safetensors"
+            layout = _make_synthetic_upstream_flash_checkpoint(ckpt)
+            patcher = load_model(ckpt, compute_dtype=torch.bfloat16)
+            dit = patcher.model.diffusion_model
+            self.assertEqual(dit.flash_layout, tuple(tuple(entry) for entry in layout))
+            block0 = dit.visual_transformer_blocks[0]
+            self.assertEqual(block0.modulation_table.dtype, torch.float32)
+            self.assertEqual(tuple(block0.modulation_table.shape), (len(DEFAULT_BAKED_TIMESTEPS), 6, 256))
+            self.assertEqual(dit.bridge_bias.dtype, torch.float32)
+            self.assertEqual(dit.visual_transformer_blocks[1].self_attention.num_heads, 2)
+
+            bridge_calls = []
+            dit.bridge.register_forward_hook(lambda *_: bridge_calls.append(1))
+            vae = _FakeVAE()
+            img = torch.rand(1, 47, 39, 3)
+            out = upscale_images(patcher, vae, img, upscale_factor=2, creativity=4, overlap=0.25)
+            self.assertEqual(tuple(out.shape), (1, 94, 78, 3))
+            self.assertTrue(bool(torch.isfinite(out).all()))
+            self.assertEqual(len(bridge_calls), 1, "bridge must run once per DiT forward")
+            self.assertEqual(vae.encode_calls, 1, "a sub-1024 px image is encoded as one shared latent")
+
+            with self.assertRaisesRegex(ValueError, "Flash runs one shared latent"):
+                upscale_images_masked_dual(patcher, vae, img, upscale_factor=2)
+
+            bad = Path(tmpdir) / "bad_layout.safetensors"
+            _make_synthetic_upstream_flash_checkpoint(bad, layout_metadata=[[1, 256]] * 47)
+            with self.assertRaisesRegex(ValueError, "flash_layout metadata"):
+                load_model(bad, compute_dtype=torch.bfloat16)
+
+    def test_flash_chunked_feed_forward_matches_full(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt = Path(tmpdir) / "flash.safetensors"
+            _make_synthetic_upstream_flash_checkpoint(ckpt)
+            dit = load_model(ckpt, compute_dtype=torch.float32).model.diffusion_model
+            block = dit.visual_transformer_blocks[FLASH_BRIDGE_INDEX]
+            torch.manual_seed(5)
+            ff_in = torch.randn(1, 250, 256)
+            residual = torch.randn(1, 250, 256)
+            gate = torch.randn(256)
+            full = block.feed_forward(ff_in, residual=residual.clone(), residual_scale=gate)
+            with patch.object(sr2_model, "FF_TOKEN_CHUNK", 64):
+                chunked = block._feed_forward(ff_in, residual.clone(), gate, fast_gelu=False, exact_mode=True)
+            torch.testing.assert_close(chunked, full)
 
     def test_kaggle_notebook_sync_hygiene_and_licenses(self):
         # #45: MIT license file must be shipped alongside Apache-2.0.

@@ -405,6 +405,11 @@ def upscale_images_masked_dual(
         )
 
     dit = _validate_model_and_vae(model_patcher, vae)
+    if getattr(dit, "flash_layout", None) is not None:
+        raise ValueError(
+            "Masked Dual Upscale mixes two creativities per 1024 px DiT tile, but Flash runs one shared "
+            "latent per image. Load a 4B checkpoint, or use 'Kandinsky ImageSR 2.0 Upscale' with Flash."
+        )
     t_base = resolve_timestep(upscale_factor, creativity_base, one_step_t_override_base, dit.baked_timesteps)
     t_protect = resolve_timestep(upscale_factor, creativity_protect, one_step_t_override_protect, dit.baked_timesteps)
 
