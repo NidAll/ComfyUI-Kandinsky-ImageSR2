@@ -169,8 +169,12 @@ def _make_synthetic_upstream_flash_checkpoint(
     *,
     model_dim: int = 256,
     layout_metadata: list[list[int]] | None = None,
+    with_metadata: bool = True,
 ) -> list[list[int]]:
-    """Tiny 47-block Flash checkpoint in upstream naming (qkv, BF16 tables, bridge, time_embed_table)."""
+    """Tiny 47-block Flash checkpoint in upstream naming (qkv, BF16 tables, bridge, time_embed_table).
+
+    ``with_metadata=False`` mirrors the upstream BF16 Diffusers file, whose config lives in config.json.
+    """
     torch.manual_seed(11)
     head_dim, time_dim, num_blocks = 128, 32, 47
     nt = len(DEFAULT_BAKED_TIMESTEPS)
@@ -214,7 +218,8 @@ def _make_synthetic_upstream_flash_checkpoint(
         "time_dim": time_dim,
         "visual_cond": False,
     }
-    save_file(sd, str(path), metadata={"kandinsky-imagesr.transformer_config": json.dumps(cfg)})
+    metadata = {"kandinsky-imagesr.transformer_config": json.dumps(cfg)} if with_metadata else None
+    save_file(sd, str(path), metadata=metadata)
     return layout
 
 
@@ -1055,6 +1060,13 @@ class KandinskyImageSR2Contracts(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "Flash runs one shared latent"):
                 upscale_images_masked_dual(patcher, vae, img, upscale_factor=2)
+
+            bare = Path(tmpdir) / "flash_bf16_no_metadata.safetensors"
+            _make_synthetic_upstream_flash_checkpoint(bare, with_metadata=False)
+            bare_patcher = load_model(bare, compute_dtype=torch.bfloat16)
+            self.assertEqual(bare_patcher.model.diffusion_model.flash_layout, dit.flash_layout)
+            bare_out = upscale_images(bare_patcher, _FakeVAE(), img, upscale_factor=2, creativity=4, overlap=0.25)
+            torch.testing.assert_close(bare_out, out)
 
             bad = Path(tmpdir) / "bad_layout.safetensors"
             _make_synthetic_upstream_flash_checkpoint(bad, layout_metadata=[[1, 256]] * 47)
