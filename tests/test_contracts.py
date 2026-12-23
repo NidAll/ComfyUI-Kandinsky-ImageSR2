@@ -92,7 +92,8 @@ from kandinsky_sr2.model import (
     neighborhood_attention,
     neighborhood_window_size,
 )
-from kandinsky_sr2.nodes_masked_dual import upscale_images_masked_dual
+from kandinsky_sr2.nodes import KandinskyImageSR2Upscale
+from kandinsky_sr2.nodes_masked_dual import KandinskyImageSR2MaskedDualUpscale, upscale_images_masked_dual
 from kandinsky_sr2.tiling import (
     VAE_DECODE_MODES,
     _decoder_view_context,
@@ -623,6 +624,12 @@ class KandinskyImageSR2Contracts(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "FLUX.2"):
                 upscale_images(patcher, _Flux2VAE(), img)
+
+    def test_upscale_nodes_take_image_first_for_bypass(self):
+        # ComfyUI feeds any-type ("*") consumers of a bypassed node from input slot 0.
+        for node in (KandinskyImageSR2Upscale, KandinskyImageSR2MaskedDualUpscale):
+            with self.subTest(node=node.__name__):
+                self.assertEqual(node.define_schema().inputs[0].get_io_type(), "IMAGE")
 
     def test_batch_wide_three_stage_loads_dit_once(self):
         # Regression test for #11: batch of 2 images must only load the DiT once across Stage 2.
