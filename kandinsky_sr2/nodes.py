@@ -82,7 +82,7 @@ class KandinskyImageSR2Upscale(io.ComfyNode):
             category="image/upscaling",
             description="Prompt-free 1-step generative super-resolution (4x/2x) or native-resolution enhancement (1x) using Kandinsky-ImageSR-2.0 and the FLUX.1 VAE.",
             inputs=[
-                # IMAGE first so bypass passes the image through (not the model).
+                # Any-type ("*") inputs receive slot 0 when this node is bypassed, so IMAGE goes first.
                 io.Image.Input(
                     "image",
                     tooltip="Input image or image batch to upscale.",

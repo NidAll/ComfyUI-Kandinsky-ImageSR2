@@ -561,7 +561,7 @@ class KandinskyImageSR2MaskedDualUpscale(io.ComfyNode):
             category="image/upscaling",
             description="Single-encode dual-creativity 1-step SR (x1/x2/x4): applies creativity_protect inside protect_mask and creativity_base elsewhere.",
             inputs=[
-                # IMAGE first so bypass passes the image through (not the model).
+                # Any-type ("*") inputs receive slot 0 when this node is bypassed, so IMAGE goes first.
                 io.Image.Input("image"),
                 io.Model.Input("model"),
                 io.Vae.Input("vae"),
