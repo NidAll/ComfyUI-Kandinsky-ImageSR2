@@ -561,9 +561,10 @@ class KandinskyImageSR2MaskedDualUpscale(io.ComfyNode):
             category="image/upscaling",
             description="Single-encode dual-creativity 1-step SR (x1/x2/x4): applies creativity_protect inside protect_mask and creativity_base elsewhere.",
             inputs=[
+                # IMAGE first so bypass passes the image through (not the model).
+                io.Image.Input("image"),
                 io.Model.Input("model"),
                 io.Vae.Input("vae"),
-                io.Image.Input("image"),
                 io.Int.Input(
                     "upscale_factor",
                     default=4,
@@ -591,9 +592,9 @@ class KandinskyImageSR2MaskedDualUpscale(io.ComfyNode):
     @classmethod
     def execute(
         cls,
+        image: torch.Tensor,
         model,
         vae,
-        image: torch.Tensor,
         upscale_factor: int = 4,
         creativity_base: int = 6,
         creativity_protect: int = 2,

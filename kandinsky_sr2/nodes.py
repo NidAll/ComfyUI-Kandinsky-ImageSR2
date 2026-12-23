@@ -82,6 +82,11 @@ class KandinskyImageSR2Upscale(io.ComfyNode):
             category="image/upscaling",
             description="Prompt-free 1-step generative super-resolution (4x/2x) or native-resolution enhancement (1x) using Kandinsky-ImageSR-2.0 and the FLUX.1 VAE.",
             inputs=[
+                # IMAGE first so bypass passes the image through (not the model).
+                io.Image.Input(
+                    "image",
+                    tooltip="Input image or image batch to upscale.",
+                ),
                 io.Model.Input(
                     "model",
                     tooltip="MODEL from Kandinsky ImageSR 2.0 Model (optionally patched via Model Attention Backend).",
@@ -89,10 +94,6 @@ class KandinskyImageSR2Upscale(io.ComfyNode):
                 io.Vae.Input(
                     "vae",
                     tooltip="Standard 16-channel FLUX.1 VAE (ae.safetensors).",
-                ),
-                io.Image.Input(
-                    "image",
-                    tooltip="Input image or image batch to upscale.",
                 ),
                 io.Combo.Input(
                     "upscale_factor",
@@ -143,9 +144,9 @@ class KandinskyImageSR2Upscale(io.ComfyNode):
     @classmethod
     def execute(
         cls,
+        image: torch.Tensor,
         model,
         vae,
-        image: torch.Tensor,
         upscale_factor: str = "4",
         creativity: int = 4,
         overlap: float = 0.25,
