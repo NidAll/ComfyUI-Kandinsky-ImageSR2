@@ -314,6 +314,21 @@ def _resolve_bf16_or_fp32(device: torch.device) -> torch.dtype:
 
 
 @contextmanager
+def _scoped_fp16_accumulation(value: bool | None):
+    """Set ``allow_fp16_accumulation`` for one VAE pass (``None`` leaves it alone) and always restore it."""
+    flags = torch.backends.cuda.matmul
+    if value is None or not hasattr(flags, "allow_fp16_accumulation"):
+        yield
+        return
+    previous = flags.allow_fp16_accumulation
+    flags.allow_fp16_accumulation = value
+    try:
+        yield
+    finally:
+        flags.allow_fp16_accumulation = previous
+
+
+@contextmanager
 def _decoder_view_context(vae, *, use_fused_norm: bool, use_fp16_conv: bool):
     """Yield ``(first_stage_model, target_dtype)`` with scoped cast/fused_norm flags; never mutates weights."""
     fsm = vae.first_stage_model
@@ -331,21 +346,12 @@ def _decoder_view_context(vae, *, use_fused_norm: bool, use_fp16_conv: bool):
     else:
         target_dtype = _resolve_vae_safe_dtype(vae)
 
-    orig_fp16_acc = getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", False)
+    fp16_acc = True if effective_fp16_conv else (None if can_fp16_conv else False)
     pqc = getattr(fsm, "post_quant_conv", None)
     with _scoped_vae_flags([fsm.decoder], fused_norm=effective_fused, cast_weights=True), _scoped_vae_flags(
         [pqc] if pqc is not None else [], fused_norm=None, cast_weights=True
-    ):
-        try:
-            if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
-                if effective_fp16_conv:
-                    torch.backends.cuda.matmul.allow_fp16_accumulation = True
-                elif not can_fp16_conv:
-                    torch.backends.cuda.matmul.allow_fp16_accumulation = False
-            yield fsm, target_dtype
-        finally:
-            if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
-                torch.backends.cuda.matmul.allow_fp16_accumulation = orig_fp16_acc
+    ), _scoped_fp16_accumulation(fp16_acc):
+        yield fsm, target_dtype
 
 
 def _decode_latent_patch_view(
@@ -363,33 +369,50 @@ def _decode_latent_patch_view(
         del out, z_in
         if device.type == "cuda":
             torch.cuda.empty_cache()
-        prev_acc = getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", False)
-        try:
-            if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
-                torch.backends.cuda.matmul.allow_fp16_accumulation = False
+        with _scoped_fp16_accumulation(False):
             out = decode_view.decode(latent_nchw.to(device=device, dtype=fallback_dtype))
-        finally:
-            if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
-                torch.backends.cuda.matmul.allow_fp16_accumulation = prev_acc
     rgb = out.float().clamp_(-1.0, 1.0).add_(1.0).mul_(0.5).movedim(1, -1).contiguous()
     del out
     return rgb
 
 
-def _select_decode_tile_lat(device: torch.device, h_lat: int, w_lat: int) -> tuple[int, int]:
-    """Choose single-pass latent decode tile size dynamically from free VRAM."""
-    if device.type != "cuda":
-        return min(96, h_lat), min(96, w_lat)
-    free_bytes = comfy.model_management.get_free_memory(device)
+def _decode_tile_grid(
+    device: torch.device, h_lat: int, w_lat: int, fused: bool
+) -> tuple[list[int], int, list[int], int]:
+    """Pick latent decode tiles ``(ys, tile_h, xs, tile_w)``: the least total area that free VRAM allows.
+
+    Decode time follows the total tile area, so the less overlap is decoded twice, the faster it is.
+    """
+    free_bytes = comfy.model_management.get_free_memory(device) if device.type == "cuda" else 0
+    overlap = 16
     if free_bytes >= (12 << 30):
-        base = 256
+        budget = 256 * 256
     elif free_bytes >= (7 << 30):
-        base = 192
+        budget = 192 * 192
     elif free_bytes >= (3584 << 20):
-        base = 128
+        budget = 128 * 128
     else:
-        base = 96
-    return min(base, h_lat), min(base, w_lat)
+        # The fused decoder is lean enough for a larger tile.
+        budget = 112 * 128 if fused and free_bytes >= (1000 << 20) else 96 * 96
+        overlap = 12
+    if h_lat * w_lat <= budget:
+        return [0], h_lat, [0], w_lat
+
+    def options(length: int) -> list[tuple[int, int]]:
+        found = [(1, length)]
+        while (tile := math.ceil((length + len(found) * overlap) / (len(found) + 1))) >= 48:
+            found.append((len(found) + 1, tile))
+        return found
+
+    _, tile_h, tile_w = min(
+        (rows * cols * th * tw, th, tw)
+        for rows, th in options(h_lat)
+        for cols, tw in options(w_lat)
+        if th * tw <= budget
+    )
+    ys, tile_h = even_tile_grid(h_lat, tile_h, overlap)
+    xs, tile_w = even_tile_grid(w_lat, tile_w, overlap)
+    return ys, tile_h, xs, tile_w
 
 
 def _choose_blend_device(device: torch.device, num_elements: int) -> torch.device:
@@ -427,6 +450,42 @@ def _get_cached_window(
     return win
 
 
+def _fp16_encoder_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Full single-head attention over ``[B, C, H, W]`` in row slices on comfy-kitchen's FP16 GEMM.
+
+    Encoder only: the decoder's attention scores overflow FP16.
+    """
+    batch, channels, height, width = q.shape
+    q, k, v = (t.reshape(batch, channels, -1).transpose(1, 2).contiguous() for t in (q, k, v))
+    q = q * channels**-0.5
+    out = torch.empty_like(q)
+    for b in range(batch):
+        for start in range(0, height * width, 1024):
+            rows = slice(start, start + 1024)
+            scores = comfy.quant_ops.ck.fp16_linear(q[b, rows], k[b])
+            torch.mm(torch.softmax(scores, dim=-1), v[b], out=out[b, rows])
+    return out.transpose(1, 2).reshape(batch, channels, height, width)
+
+
+@contextmanager
+def _scoped_encoder_attention(encoder: nn.Module, enabled: bool):
+    """Swap the encoder's mid-block attention for the FP16 one and always restore it."""
+    block = getattr(getattr(encoder, "mid", None), "attn_1", None)
+    if not enabled or not hasattr(block, "optimized_attention") or not hasattr(comfy.quant_ops.ck, "fp16_linear"):
+        yield
+        return
+    previous = block.optimized_attention
+
+    def attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        return (_fp16_encoder_attention if q.dtype == torch.float16 else previous)(q, k, v)
+
+    block.optimized_attention = attention
+    try:
+        yield
+    finally:
+        block.optimized_attention = previous
+
+
 @contextmanager
 def _encoder_view(vae):
     """Yield ``encode(pixels_nchw [0, 1]) -> scaled CPU FP32 latent`` with resident non-mutating VAE flags."""
@@ -439,24 +498,32 @@ def _encoder_view(vae):
         return
 
     # Fused GroupNorm+SiLU encoder: faster and needs less headroom, so the DiT can stay resident on
-    # small cards. On the tile shapes used here (square 1024 px, Flash 496-1024 px in 16 px steps) its
-    # error against an FP32 encode matches the unfused BF16 encoder's.
+    # small cards. FP16 reaches the compiled convolution (SM80+); a VAE the user set to FP32 stays in FP32.
     fused = _has_kitchen_vae_ops()
     with _cuda_ctx(vae.device):
         _ensure_vae_resident(vae, headroom_bytes=(1100 << 20) if fused else (1600 << 20))
         enc_dtype = _resolve_vae_safe_dtype(vae)
+        fallback_dtype = _resolve_bf16_or_fp32(vae.device)
+    fp16_conv = fused and enc_dtype != torch.float32 and _supports_kitchen_fp16_conv3d(vae.device)
+    if fp16_conv:
+        enc_dtype = torch.float16
     fsm = vae.first_stage_model
     qc = getattr(fsm, "quant_conv", None)
 
     def encode_accelerated(pixels: torch.Tensor) -> torch.Tensor:
-        x_in = (pixels * 2.0 - 1.0).to(device=vae.device, dtype=enc_dtype)
-        raw_latent = fsm.encode(x_in)
+        x_in = (pixels * 2.0 - 1.0).to(device=vae.device)
+        raw_latent = fsm.encode(x_in.to(dtype=enc_dtype))
+        if enc_dtype == torch.float16 and not bool(torch.isfinite(raw_latent).all()):
+            with _scoped_fp16_accumulation(False):
+                raw_latent = fsm.encode(x_in.to(dtype=fallback_dtype))
         return raw_latent.float().mul_(VAE_SCALING_FACTOR).cpu()
 
     # Scoped flags on the original modules preserve module identity for aimdo.
     with _cuda_ctx(vae.device), _scoped_vae_flags(
         [fsm.encoder], fused_norm=fused, cast_weights=True
-    ), _scoped_vae_flags([qc] if qc is not None else [], fused_norm=None, cast_weights=True):
+    ), _scoped_vae_flags([qc] if qc is not None else [], fused_norm=None, cast_weights=True), (
+        _scoped_fp16_accumulation(True if fp16_conv else None)
+    ), _scoped_encoder_attention(fsm.encoder, fp16_conv):
         yield encode_accelerated
 
 
@@ -600,10 +667,11 @@ def _decode_stitched_latent_single_pass(
 
     if decode_view is None and getattr(vae, "patcher", None) is not None:
         # A stock ComfyUI VAE (e.g. TAEF1) sizes its own decode and falls back to tiled decode on OOM.
-        tile_h, tile_w = h_lat, w_lat
+        ys, tile_h, xs, tile_w = [0], h_lat, [0], w_lat
     else:
-        tile_h, tile_w = _select_decode_tile_lat(device, h_lat, w_lat)
-    if h_lat <= tile_h and w_lat <= tile_w:
+        fused = bool(getattr(getattr(decode_view, "decoder", None), "fused_norm", False))
+        ys, tile_h, xs, tile_w = _decode_tile_grid(device, h_lat, w_lat, fused)
+    if len(ys) == 1 and len(xs) == 1:
         if decode_view is not None:
             rgb = _decode_latent_patch_view(
                 decode_view, device, stitched_latent, target_dtype, fallback_dtype
@@ -613,11 +681,6 @@ def _decode_stitched_latent_single_pass(
         if pbar_budget > 0:
             pbar.update(pbar_budget)
         return rgb
-
-    ov_h = min(16 if tile_h >= 128 else 12, tile_h // 4)
-    ov_w = min(16 if tile_w >= 128 else 12, tile_w // 4)
-    ys, tile_h = even_tile_grid(h_lat, tile_h, ov_h)
-    xs, tile_w = even_tile_grid(w_lat, tile_w, ov_w)
 
     blend_dev = _choose_blend_device(device if decode_view is not None else torch.device("cpu"), out_h * out_w * 3)
     accumulator = torch.zeros((1, out_h, out_w, 3), dtype=torch.float32, device=blend_dev)
@@ -867,8 +930,11 @@ def _encode_flash_latents(
     latents: list[torch.Tensor] = []
     with _encoder_view(vae) as encode:
         for idx in range(images.shape[0]):
-            nchw = images[idx : idx + 1, ..., :3].permute(0, 3, 1, 2).contiguous().float().cpu()
-            padded = _flash_pad(_flash_reference(nchw, upscale_factor))
+            nchw = images[idx : idx + 1, ..., :3].permute(0, 3, 1, 2).contiguous().float()
+            up_dev = _choose_blend_device(
+                getattr(vae, "device", torch.device("cpu")), nchw.numel() * upscale_factor**2
+            )
+            padded = _flash_pad(_flash_reference(nchw.to(device=up_dev), upscale_factor))
             height, width = padded.shape[-2:]
             ys, tile_h = flash_vae_grid(height, tile_size, overlap)
             xs, tile_w = flash_vae_grid(width, tile_size, overlap)
@@ -926,13 +992,13 @@ def _decode_flash_images(
             decoded = _decode_stitched_latent_single_pass(
                 vae, latent / VAE_SCALING_FACTOR, decode_view, target_dtype, fallback_dtype, pbar=pbar, pbar_budget=1
             )
-            nchw = images[idx : idx + 1, ..., :3].permute(0, 3, 1, 2).contiguous().float().cpu()
-            ref = _flash_reference(nchw, upscale_factor)
+            nchw = images[idx : idx + 1, ..., :3].permute(0, 3, 1, 2).contiguous().float()
+            # On the VAE's GPU for any VAE (TAEF1 included) when it fits; CPU otherwise.
+            fix_dev = _choose_blend_device(device, 4 * nchw.numel() * upscale_factor**2)
+            ref = _flash_reference(nchw.to(device=fix_dev), upscale_factor)
             height, width = ref.shape[-2:]
             sr = decoded[:, :height, :width, :3].permute(0, 3, 1, 2)
-            # On the VAE's GPU for any VAE (TAEF1 included) when it fits; CPU otherwise.
-            fix_dev = _choose_blend_device(device, 4 * sr.numel())
-            fixed = wavelet_color_fix(sr.to(device=fix_dev), ref.to(device=fix_dev))
+            fixed = wavelet_color_fix(sr.to(device=fix_dev), ref)
             outputs.append(fixed.permute(0, 2, 3, 1).cpu().contiguous())
             del decoded, sr, ref, fixed
         return outputs

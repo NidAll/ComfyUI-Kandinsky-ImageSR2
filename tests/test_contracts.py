@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -96,7 +97,10 @@ from kandinsky_sr2.nodes import KandinskyImageSR2Upscale
 from kandinsky_sr2.nodes_masked_dual import KandinskyImageSR2MaskedDualUpscale, upscale_images_masked_dual
 from kandinsky_sr2.tiling import (
     VAE_DECODE_MODES,
+    _decode_tile_grid,
     _decoder_view_context,
+    _fp16_encoder_attention,
+    _has_kitchen_vae_ops,
     _supports_kitchen_fp16_conv3d,
     boundary_aware_window,
     even_tile_grid,
@@ -249,9 +253,11 @@ class _FakeVAE:
 
 
 class _FakeAcceleratedEncoder(nn.Module):
-    def __init__(self, dtype: torch.dtype):
+    def __init__(self, dtype: torch.dtype, *, inject_fp16_nan_once: bool = False):
         super().__init__()
         self.fused_norm = False
+        self._inject_fp16_nan_once = inject_fp16_nan_once
+        self.encode_dtypes_seen: list[torch.dtype] = []
         self.conv_in = comfy.ops.disable_weight_init.Conv2d(3, 16, kernel_size=3, padding=1, dtype=dtype)
         self.seen_conv_ids: list[int] = []
         with torch.no_grad():
@@ -263,8 +269,11 @@ class _FakeAcceleratedEncoder(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         self.seen_conv_ids.append(id(self.conv_in))
-        h = self.conv_in(x)
-        return F.avg_pool2d(h, kernel_size=8, stride=8)
+        self.encode_dtypes_seen.append(x.dtype)
+        h = F.avg_pool2d(self.conv_in(x), kernel_size=8, stride=8)
+        if self._inject_fp16_nan_once and self.encode_dtypes_seen == [torch.float16]:
+            return torch.full_like(h, float("nan"))
+        return h
 
 
 class _FakeAcceleratedDecoder(nn.Module):
@@ -303,7 +312,7 @@ class _FakeAcceleratedDecoder(nn.Module):
 class _FakeFirstStageModel(nn.Module):
     def __init__(self, dtype: torch.dtype, *, inject_fp16_nan_once: bool = False):
         super().__init__()
-        self.encoder = _FakeAcceleratedEncoder(dtype)
+        self.encoder = _FakeAcceleratedEncoder(dtype, inject_fp16_nan_once=inject_fp16_nan_once)
         self.decoder = _FakeAcceleratedDecoder(dtype, inject_fp16_nan_once=inject_fp16_nan_once)
         self.quant_conv = nn.Identity()
         self.post_quant_conv = nn.Identity()
@@ -701,11 +710,53 @@ class KandinskyImageSR2Contracts(unittest.TestCase):
                     self.assertTrue(all(cid == id(vae.first_stage_model.encoder.conv_in) for cid in vae.first_stage_model.encoder.seen_conv_ids))
                     self.assertTrue(all(cid == id(vae.first_stage_model.decoder.conv_in) for cid in vae.first_stage_model.decoder.seen_conv_ids))
 
+                    enc_seen = vae.first_stage_model.encoder.encode_dtypes_seen
+                    if _has_kitchen_vae_ops() and _supports_kitchen_fp16_conv3d(dev):
+                        self.assertEqual(enc_seen[0], torch.float16)
+                        self.assertEqual(torch.bfloat16 in enc_seen, mode == "fast_pixel_blend")
+                    else:
+                        self.assertNotIn(torch.float16, enc_seen)
+
                     if mode == "exact_stock_pixel_blend":
                         self.assertTrue(all(not f for f in vae.first_stage_model.decoder.fused_flags_seen))
                     if mode == "fast_pixel_blend":
                         self.assertTrue(bool(vae.first_stage_model.decoder.nan_events))
                         self.assertIn(torch.bfloat16, vae.first_stage_model.decoder.decode_dtypes_seen)
+
+    def test_fp16_encoder_attention_matches_full_attention(self):
+        if not (USE_CUDA and torch.cuda.is_available() and _supports_kitchen_fp16_conv3d(torch.device("cuda:0"))):
+            self.skipTest("FP16 encoder attention requires --cuda on SM80+")
+        torch.manual_seed(0)
+        # 1536 tokens: one full row slice plus a partial one.
+        q, k, v = (torch.randn(2, 512, 32, 48, device="cuda") for _ in range(3))
+        flat = [t.flatten(2).transpose(1, 2)[:, None] for t in (q, k, v)]
+        want = F.scaled_dot_product_attention(*flat)[:, 0].transpose(1, 2).reshape(q.shape)
+        got = _fp16_encoder_attention(q.half(), k.half(), v.half()).float()
+        self.assertLess(((got - want).norm() / want.norm()).item(), 1e-2)
+
+    def test_decode_tile_grid_covers_image_within_budget(self):
+        dev = torch.device("cuda:0")
+        for free_mb, fused, budget, overlap in (
+            (900, True, 96 * 96, 12),
+            (1300, False, 96 * 96, 12),
+            (1300, True, 112 * 128, 12),
+            (4000, True, 128 * 128, 16),
+            (8000, False, 192 * 192, 16),
+            (16000, True, 256 * 256, 16),
+        ):
+            with patch("comfy.model_management.get_free_memory", return_value=free_mb << 20):
+                for h_lat in (62, 97, 115, 192, 300, 512, 1024):
+                    for w_lat in (62, 96, 128, 256, 333, 1024):
+                        ys, tile_h, xs, tile_w = _decode_tile_grid(dev, h_lat, w_lat, fused)
+                        self.assertLessEqual(tile_h * tile_w, budget)
+                        for starts, tile, length in ((ys, tile_h, h_lat), (xs, tile_w, w_lat)):
+                            self.assertEqual((starts[0], starts[-1] + tile), (0, length))
+                            self.assertTrue(all(overlap <= a + tile - b < tile for a, b in zip(starts, starts[1:])))
+                        side = math.isqrt(budget)
+                        old_h, old_w = even_tile_grid(h_lat, side, overlap), even_tile_grid(w_lat, side, overlap)
+                        self.assertLessEqual(
+                            len(ys) * tile_h * len(xs) * tile_w, len(old_h[0]) * old_h[1] * len(old_w[0]) * old_w[1]
+                        )
 
     def test_fp16_conv3d_gated_on_sm80_and_clears_fp16_acc_below_sm80(self):
         # Regression test: comfy_kitchen.fp16_conv3d requires SM80+; pre-Ampere (< sm_80) must

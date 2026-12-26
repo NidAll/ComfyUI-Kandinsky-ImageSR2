@@ -144,7 +144,7 @@ Encodes the input image, runs the 1-step upscaler across tiles (or over the whol
 - **Fused GPU operations:** Uses `comfy-kitchen` kernels and lightweight Triton kernels (with automatic PyTorch fallback) to merge normalization, positional embeddings, bias adds, and residual updates into fewer memory passes.
 - **Smart 3-stage tiling & memory streaming:** Instead of swapping the VAE and upscaler in and out of VRAM on every tile or image, the node encodes all tiles across the whole batch once, runs the upscaler once (prefetching upcoming blocks in the background when VRAM is tight), and decodes once.
 - **Neighborhood attention without gathers (Flash):** A fused Triton kernel computes each token's 31×31 window inside the kernel, so it never copies key regions or builds masks.
-- **Fast, safe VAE encoding and decoding:** Keeps the 160 MB FLUX.1 VAE resident on GPU so ComfyUI doesn't fall back to slow multi-pass tiled decoding. Weights are cast per call, so your shared VAE stays untouched for later nodes. The encoder uses fused normalization, and decode tiles are spaced evenly so overlaps stay small.
+- **Fast, safe VAE encoding and decoding:** Keeps the 160 MB FLUX.1 VAE resident on GPU so ComfyUI doesn't fall back to slow multi-pass tiled decoding. Weights are cast per call, so your shared VAE stays untouched for later nodes. The encoder uses fused normalization plus FP16 convolutions and attention where the GPU supports them, and retries in BF16 or FP32 if a value overflows. Decode tiles are shaped so that as little of the image as possible is decoded twice.
 
 ---
 
