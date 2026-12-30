@@ -1,6 +1,6 @@
 # Kandinsky ImageSR 2.0 for ComfyUI
 
-Native ComfyUI custom nodes for [Kandinsky Lab's Kandinsky-ImageSR-2.0](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0), a **1-step, prompt-free** generative image upscaler. It does **2×** and **4×** super-resolution, plus **1×** native-resolution enhancement (same size, sharper detail).
+Native ComfyUI custom nodes for [Kandinsky Lab's Kandinsky-ImageSR-2.0](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0), a **1-step, prompt-free** generative image upscaler. It does **2×** and **4×** super-resolution, plus **1×** native-resolution enhancement (same size, sharper detail). It also upscales **videos**, running the model on keyframes only.
 
 The pack runs both models in the family with the same nodes:
 
@@ -76,6 +76,7 @@ Restart ComfyUI and drag in a ready-made workflow. They work with either model: 
 - `workflows/upscale_4x.json`
 - `workflows/upscale_2x.json`
 - `workflows/upscale_1x.json` (native-resolution enhancement)
+- `workflows/upscale_video_2x.json` (video, set up for Flash)
 
 Basic graph:
 
@@ -137,6 +138,24 @@ Encodes the input image, runs the 1-step upscaler across tiles (or over the whol
 
 ---
 
+### Node 4: `Kandinsky ImageSR 2.0 Video Upscale` *(category: `video`)*
+
+Takes a `VIDEO` (from **Load Video** or **Create Video**) and returns an upscaled `VIDEO` with the same audio, frame rate and length. Connect it to **Save Video**; on `auto`, Save Video copies the result without encoding it again.
+
+The model runs on keyframes. For each frame between two of them, the node upscales the frame with a bicubic filter and adds the detail of both keyframes, moved along with the motion. This is much faster than running the model on every frame, and it flickers less, because the model invents slightly different detail each time it runs.
+
+| Setting | Default | What it does & when to change it |
+| --- | --- | --- |
+| **`upscale_factor`** | `2` | **`2`**, **`4`** or **`1`**. `4` makes four times as many pixels as `2` and takes about five times as long. |
+| **`creativity`** | `4` | Same as in the image node. |
+| **`keyframe_interval`** | `8` | Most frames between two runs of the model. The node adds keyframes by itself where the picture changes too much to follow (fast motion, flashes, fades). Lower it to `4` if moving detail looks soft; `1` runs the model on every frame. |
+| **`overlap`**, **`tile_batch_size`** | `0.25`, `1` | Advanced; same as in the image node. |
+
+- **Fastest setup:** Flash with the `taef1` VAE (**Load VAE** lists it when its files are in `models/vae_approx/`). Flat areas come out slightly rougher than with `ae.safetensors`.
+- **Memory:** output frames go straight to a temporary file, so 4× needs no extra RAM. The input clip is held in RAM uncompressed, as ComfyUI does for any video: about 12 bytes per pixel per frame. Split very long clips.
+
+---
+
 ## What Makes This Pack Fast (Plain-English Summary)
 
 - **Removed 2.31 GB of redundant weights without losing accuracy:** In the original release, a large set of modulation layers only ever runs on 26 fixed timestep values (and a third of those weights are unused). Precomputing that small FP32 lookup table shrinks this part from **2.36 GB down to ~80 MB** and removes 51 matrix multiplies per tile. (Upstream now ships a similar table, but in BF16; ours keeps FP32.)
@@ -176,6 +195,8 @@ python tests/test_contracts.py
 python tests/test_contracts.py --cuda
 python tests/test_masked_dual.py
 python tests/test_masked_dual.py --cuda
+python tests/test_video.py
+python tests/test_video.py --cuda
 ```
 
 - **Package code:** GPL-3.0 ([LICENSE](LICENSE)), with third-party attributions in [NOTICE](NOTICE).

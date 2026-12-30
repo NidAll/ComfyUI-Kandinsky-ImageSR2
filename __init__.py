@@ -1,5 +1,9 @@
 from comfy_api.latest import ComfyExtension
-from .kandinsky_sr2.nodes import KandinskyImageSR2Loader, KandinskyImageSR2Upscale
+from .kandinsky_sr2.nodes import (
+    KandinskyImageSR2Loader,
+    KandinskyImageSR2Upscale,
+    KandinskyImageSR2VideoUpscale,
+)
 from .kandinsky_sr2.nodes_masked_dual import KandinskyImageSR2MaskedDualUpscale
 
 
@@ -9,6 +13,7 @@ class KandinskyImageSR2Extension(ComfyExtension):
             KandinskyImageSR2Loader,
             KandinskyImageSR2Upscale,
             KandinskyImageSR2MaskedDualUpscale,
+            KandinskyImageSR2VideoUpscale,
         ]
 
 

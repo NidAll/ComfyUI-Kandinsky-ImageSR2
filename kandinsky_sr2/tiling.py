@@ -1024,11 +1024,12 @@ def _upscale_images_flash(
     overlap: float,
     tile_batch_size: int,
     vae_decode_mode: str,
+    pbar,
 ) -> torch.Tensor:
     """Flash: one shared latent per image (no DiT tiles), neighborhood attention inside the DiT."""
     tile_size = int(dit.baked_latent_size) * 8
-    count = images.shape[0]
-    pbar = comfy.utils.ProgressBar(count * 3)
+    if pbar is None:
+        pbar = comfy.utils.ProgressBar(images.shape[0] * 3)
     latents = _encode_flash_latents(vae, images, upscale_factor, tile_size, overlap, pbar)
     corrected = _run_dit_stage_batch(
         model_patcher, dit, [[lat] for lat in latents], timestep, tile_batch_size, pbar
@@ -1050,8 +1051,12 @@ def upscale_images(
     tile_batch_size: int = 1,
     one_step_t_override: float | str = "auto",
     vae_decode_mode: str = "fast_pixel_blend",
+    pbar=None,
 ) -> torch.Tensor:
-    """Upscale a batch of ComfyUI IMAGE tensors ``[B, H, W, 3]`` using a batch-wide 3-stage pipeline."""
+    """Upscale a batch of ComfyUI IMAGE tensors ``[B, H, W, 3]`` using a batch-wide 3-stage pipeline.
+
+    ``pbar`` lets a caller that reports its own progress replace the per-tile progress bar.
+    """
     vae_decode_mode = _VAE_DECODE_MODE_ALIASES.get(vae_decode_mode, vae_decode_mode)
     if vae_decode_mode not in VAE_DECODE_MODES:
         raise ValueError(
@@ -1069,7 +1074,7 @@ def upscale_images(
     )
     if getattr(dit, "flash_layout", None) is not None:
         return _upscale_images_flash(
-            model_patcher, dit, vae, images, upscale_factor, timestep, overlap, tile_batch_size, vae_decode_mode
+            model_patcher, dit, vae, images, upscale_factor, timestep, overlap, tile_batch_size, vae_decode_mode, pbar
         )
 
     lat_tile = int(dit.baked_latent_size)
@@ -1102,7 +1107,8 @@ def upscale_images(
             }
         )
 
-    pbar = comfy.utils.ProgressBar(total_tiles * 3)
+    if pbar is None:
+        pbar = comfy.utils.ProgressBar(total_tiles * 3)
 
     # Stage 1: Encode every tile across the batch once while VAE is resident.
     all_lq_latents = _encode_batch_tiles(vae, plans, tile_size, pbar)

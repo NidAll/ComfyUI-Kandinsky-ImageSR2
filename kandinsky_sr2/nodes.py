@@ -9,6 +9,7 @@ from comfy_api.latest import io
 from .integration import load_model
 from .model import DEFAULT_BAKED_TIMESTEPS
 from .tiling import VAE_DECODE_MODES, upscale_images
+from .video import upscale_video
 
 _COMPUTE_DTYPES: dict[str, torch.dtype | None] = {
     "auto": None,
@@ -167,3 +168,96 @@ class KandinskyImageSR2Upscale(io.ComfyNode):
             vae_decode_mode=vae_decode_mode,
         )
         return io.NodeOutput(out)
+
+
+class KandinskyImageSR2VideoUpscale(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="KandinskyImageSR2VideoUpscale",
+            display_name="Kandinsky ImageSR 2.0 Video Upscale",
+            category="video",
+            search_aliases=["video upscale", "video super resolution", "upscale video"],
+            description="Fast video upscaling: the model runs on keyframes and its detail follows the motion to the frames between. Keeps audio and frame rate.",
+            inputs=[
+                # Any-type ("*") inputs receive slot 0 when this node is bypassed, so VIDEO goes first.
+                io.Video.Input(
+                    "video",
+                    tooltip="Video to upscale, from Load Video or Create Video.",
+                ),
+                io.Model.Input(
+                    "model",
+                    tooltip="MODEL from Kandinsky ImageSR 2.0 Model. Flash is the fastest.",
+                ),
+                io.Vae.Input(
+                    "vae",
+                    tooltip="Standard 16-channel FLUX.1 VAE (ae.safetensors), or taef1 for more speed and slightly rougher flat areas.",
+                ),
+                io.Combo.Input(
+                    "upscale_factor",
+                    options=["4", "2", "1"],
+                    default="2",
+                    tooltip="Target spatial upscale factor. 4x makes four times as many pixels as 2x and takes about five times as long.",
+                ),
+                io.Int.Input(
+                    "creativity",
+                    default=4,
+                    min=0,
+                    max=8,
+                    step=1,
+                    tooltip="Calibrated detail strength (0 = most faithful, 4 = default balance, 8 = strongest hallucinated detail).",
+                ),
+                io.Int.Input(
+                    "keyframe_interval",
+                    default=8,
+                    min=1,
+                    max=32,
+                    step=1,
+                    tooltip="Most frames between two runs of the model. Higher is faster. Fast motion and cuts get more keyframes automatically. 1 runs the model on every frame.",
+                ),
+                io.Float.Input(
+                    "overlap",
+                    default=0.25,
+                    min=0.0,
+                    max=0.75,
+                    step=0.05,
+                    advanced=True,
+                    tooltip="Tile overlap fraction, as in the image node.",
+                ),
+                io.Int.Input(
+                    "tile_batch_size",
+                    default=1,
+                    min=1,
+                    max=8,
+                    step=1,
+                    advanced=True,
+                    tooltip="1024x1024 tiles the 4B model processes in parallel. No effect with Flash.",
+                ),
+            ],
+            outputs=[io.Video.Output()],
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        video,
+        model,
+        vae,
+        upscale_factor: str = "2",
+        creativity: int = 4,
+        keyframe_interval: int = 8,
+        overlap: float = 0.25,
+        tile_batch_size: int = 1,
+    ):
+        return io.NodeOutput(
+            upscale_video(
+                model,
+                vae,
+                video,
+                upscale_factor=int(upscale_factor),
+                creativity=int(creativity),
+                keyframe_interval=int(keyframe_interval),
+                overlap=float(overlap),
+                tile_batch_size=int(tile_batch_size),
+            )
+        )

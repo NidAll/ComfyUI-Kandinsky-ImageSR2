@@ -1,0 +1,57 @@
+{
+  "1": {
+    "class_type": "KandinskyImageSR2Loader",
+    "inputs": {
+      "model_name": "Kandinsky-ImageSR-2.0-Flash-INT8-ConvRot.safetensors",
+      "compute_dtype": "auto",
+      "fast_gelu_fusion": true,
+      "exact_mode": false
+    }
+  },
+  "2": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "ae.safetensors"
+    }
+  },
+  "3": {
+    "class_type": "LoadVideo",
+    "inputs": {
+      "file": "example.mp4"
+    }
+  },
+  "4": {
+    "class_type": "KandinskyImageSR2VideoUpscale",
+    "inputs": {
+      "video": [
+        "3",
+        0
+      ],
+      "model": [
+        "1",
+        0
+      ],
+      "vae": [
+        "2",
+        0
+      ],
+      "upscale_factor": "2",
+      "creativity": 4,
+      "keyframe_interval": 8,
+      "overlap": 0.25,
+      "tile_batch_size": 1
+    }
+  },
+  "5": {
+    "class_type": "SaveVideo",
+    "inputs": {
+      "video": [
+        "4",
+        0
+      ],
+      "filename_prefix": "video/kandinsky_sr2_x2",
+      "format": "auto",
+      "format.codec": "auto"
+    }
+  }
+}
